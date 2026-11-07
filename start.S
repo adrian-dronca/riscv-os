@@ -37,6 +37,11 @@
 
 .text
 _start:
+
+    # Must determine which Machine Hart ID win hart lottery 
+    #csrr t0, mhartid
+    #bnez t0, multi_hart_init # Jump tot init multi hart, temp only 0 exist
+
     # init the stack pointer
     la sp, _stack_top
 
@@ -72,6 +77,10 @@ _start:
 
 stop:
     j stop
+
+multi_hart_init:
+    wfi # Wait for Interrupt
+    j multi_hart_init
 
 init_ram:
     # t0 - current address
@@ -120,6 +129,7 @@ uart_putchar:
 _msg:
     .asciz "Hello World!\n"
 
+.balign 4 # Fix for compressed instructions shifting mtvec and not triggering any int 
 trap_handler:
 
     #On RV64, each register is 8 bytes:
