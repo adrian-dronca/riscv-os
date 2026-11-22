@@ -1,7 +1,7 @@
 
 .global _start
 
-.equ UART_BASE_ADDRESS, 0x10000000 # Base address of the UART peripheral in QEMUvirt
+#.equ UART_BASE_ADDRESS, 0x10000000 # Base address of the UART peripheral in QEMUvirt
 /*
     QEMUvirt specific memory addresses for CLI (Core Local Interruptor) /
      ACLINT (Advanced Core Local Interruptor) timer hardware
@@ -45,6 +45,7 @@
 .equ NODE_CPUS,             2
 .equ NODE_CPU,              3
 .equ NODE_SOC,              4
+.equ NODE_UART,             5
 # Property flags
 .equ NODE_PROP_DEVICE_TYPE, (1 << 0)
 .equ NODE_PROP_REG,         (1 << 1)
@@ -144,7 +145,10 @@ platform_info:
         .asciz "device_type"
     str_reg:
         .asciz "reg"
-
+    str_compatible:
+        .asciz "compatible"
+    str_ns16550a:
+        .asciz "ns16550a"
 .text
 _start:
     mv s2, a1 # QEMU keeps DTB address in reg a1 TODO check if needed
@@ -249,9 +253,10 @@ uart_putstring_end:
     ret
 
 uart_putchar:
-    li t0, UART_BASE_ADDRESS
-    sb a0, 0(t0)
+    la t0, platform_uart_base
+    ld t0, 0(t0)
 
+    sb a0, 0(t0)
     ret # jalr x0, 0(ra)
     
 
@@ -259,18 +264,18 @@ uart_dtb_failure:
     # Input of DTB status in a0
     # no output 
     # Preserve stack pointer and a0 = DTB Status
-    PUSH2 sp, a0
+    PUSH2 ra, a0
 
     la a0, _msg_dtb_fault  # Load address pointer to _msg_dtb_fault
     jal ra, uart_putstring # Jump/Call the function and return the address to ra register
 
-    POP2 sp, a0
+    POP2 ra, a0
     ret # jalr x0, 0(ra)
 
 _msg_dtb_fault:
     .asciz "Device Tree Blob initialization failed. Unable to located valid DTB. "
 _msg:
-    .asciz "Hello World!\n"
+    .asciz "Hello World after UART RAM base address self-discovery!\n"
 
 .balign 4 # Fix for compressed instructions shifting mtvec and not triggering any int
           # Its aligned by 4 bytes because its the minimum instruction size and to be div with 4 
@@ -695,7 +700,7 @@ dtb_context_parser:
     # s10 = temporary pointer for the current depth used in node stack
     PUSH4 ra, s0, s1, s2
     PUSH4 s3, s4, s8, s9
-    PUSH s10 
+    PUSH4 s10, s5, s6, s7 
 
     # Start from dtb_context_struct_base
     la t1,  dtb_context_struct_base     # get the address of dtb_context_struct_base
@@ -731,7 +736,7 @@ _fdt_struct_start:
     # check for FDT_BEGIN_NODE
     li t0, FDT_BEGIN_NODE
     beq t0, a0, _fdt_struct_begin 
-    j _fdt_struct_end
+    j _fdt_parser_fault
 
     # 2nd loop FDT_BEGIN_NODE until FDT_END_NODE
     _fdt_struct_begin:
@@ -804,12 +809,12 @@ _fdt_struct_start:
         mv s8, t1
                 
         # check if node type is memory
-        la s5, str_device_type
-        mv s6, s7
+        la a0, str_device_type
+        mv a1, s7
         jal ra, str_compare         # check if property name is device_type
         bnez a0, 3f
-        la s5, str_memory           # check if property value is memory
-        mv s6, s8
+        la a0, str_memory           # check if property value is memory
+        mv a1, s8
         jal ra, str_compare
         bnez a0, 3f
         # when code reach this point the device_type = memory
@@ -820,8 +825,8 @@ _fdt_struct_start:
             sd s9, 8(s10)
         3:
         # check for property name = "reg"
-        la s5, str_reg
-        mv s6, s7
+        la a0, str_reg
+        mv a1, s7
         jal ra, str_compare
         bnez a0, 4f
         # property name = reg
@@ -830,6 +835,26 @@ _fdt_struct_start:
             sd s8, 16(s10)
             sd s1, 24(s10)
         4:
+        # check node property "compatible" used for serial config
+        la a0, str_compatible
+        mv a1, s7
+        jal ra, str_compare         # 
+        bnez a0, 5f
+        la a0, str_ns16550a           # check if property value is "ns16550a"
+        mv a1, s8
+        jal ra, str_compare
+        bnez a0, 5f
+        # when code reach this point the compatible = "ns16550a"
+            # property name = compatible
+            li s4, NODE_UART
+            ori s9, s9, NODE_PROP_COMPATIBLE
+            sd s4, 0(s10)
+            sd s9,  8(s10)
+
+            #j _debug
+            
+#_debug_test:
+        5: # next token
         # property data is variable so next token is s0 = s0 + s1
         addi s0, s0, 8
         add s0, s0, s1
@@ -851,7 +876,7 @@ _fdt_struct_start:
         ld s8, 16(s10)
         ld s1, 24(s10)
         
-        # check if node is memory
+        # node type = memory
         li t0, NODE_MEMORY
         bne s4, t0, 1f
         # check if property name = reg
@@ -863,6 +888,7 @@ _fdt_struct_start:
         # s4 = NODE_MEMORY
         # s8 = address of reg data
         # s1 = length of reg data
+        # s9 = property flags 
         #
         # decode RAM base + size.
         #j _fdt_memory_complete
@@ -882,6 +908,18 @@ _fdt_struct_start:
         sd a0, 0(t0)
 
         1:
+            # Check for UART Node
+            li t0, NODE_UART                                        # load for comparison
+            bne s4, t0, 2f                                          # compare if node is UART type
+            li t0, NODE_PROP_COMPATIBLE | NODE_PROP_REG             # load for comparison
+            and t1, s9, t0                                          # check for property flags
+            bne t1, t0, _fdt_parser_fault                           
+            mv a0, s8                                               # prepare input for call
+            jal ra, dtb_read_u64_big_endian_cells                   # get address cell and size
+            la t0, platform_uart_base                               # store UART base address
+            sd a0, 0(t0)
+
+            2:
             # clear s4 and s9
             li s4, NODE_UNKNOWN
             li s9, 0
@@ -901,7 +939,7 @@ _fdt_struct_start:
         bnez s3, _fdt_parser_fault      # reached end of FTD
         li a0, 0                        # According to ABI convention a0 = output, 0 - success
 
-        POP s10
+        POP4 s10, s5, s6, s7 
         POP4 s3, s4, s8, s9
         POP4 ra, s0, s1, s2
         ret
@@ -910,37 +948,39 @@ _fdt_struct_start:
         j stop 
 
     str_compare:
-        # a5 input pointer to str1
-        # a6 input pointer to str2
+        # a0 input pointer to str1
+        # a1 input pointer to str2
         # a0 = output
         
         # init output with fault
-        li a0, 1
+        li t2, 1
         1: 
-            lbu t0, 0(s5)               # check one byte 
-            lbu t1, 0(s6)               # check one byte
+            lbu t0, 0(a0)               # check one byte 
+            lbu t1, 0(a1)               # check one byte
             bne t0, t1, str_compare_failed # if t0 != t1 str_compare_failed             
             # if byte is null " " 
             beqz t0, 1f
 
             # increment next character
-            addi s5, s5, 1
-            addi s6, s6, 1
+            addi a0, a0, 1
+            addi a1, a1, 1
 
             j 1b
         1:
             # string compare successful
-            li a0, 0
+            li t2, 0
             j str_compare_ret
 
         str_compare_ret:
+            mv a0, t2
             ret
         
         str_compare_failed:
+            mv a0, t2
             j str_compare_ret
 
 _debug:
-    ret
+    #j _debug_test
     #j _debug
 _debug2:
     j _debug
