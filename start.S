@@ -21,10 +21,42 @@
 .equ TRAP_INT_MACHINE_TIMER, 7
 .equ TRAP_INT_MACHINE_EXTERNAL, 11
 
-
+# List of invalid exceptions
 .equ TRAP_EXCEPTION_ILLEGAL_INSTRUCTION, 2
 .equ TRAP_EXCEPTION_BREAKPOINT,          3
 .equ TRAP_EXCEPTION_M_ECALL,            11
+# List of invalid Device Tree Blob
+.equ DTB_OK,                0
+.equ DTB_ERR_MAGIC,         1
+.equ DTB_ERR_TOTALSIZE,     2
+.equ DTB_ERR_VERSION,       3
+.equ DTB_ERR_STRUCT,        4
+.equ DTB_ERR_STRINGS,       5
+.equ DTB_ERR_RSVMAP,        6
+# List of FDT Tokens
+.equ FDT_BEGIN_NODE,        1
+.equ FDT_END_NODE,          2
+.equ FDT_PROP,              3
+.equ FDT_NOP,               4
+.equ FDT_END,               9
+# List of Node type
+.equ NODE_UNKNOWN,          0
+.equ NODE_MEMORY,           1
+.equ NODE_CPUS,             2
+.equ NODE_CPU,              3
+.equ NODE_SOC,              4
+# Property flags
+.equ NODE_PROP_DEVICE_TYPE, (1 << 0)
+.equ NODE_PROP_REG,         (1 << 1)
+.equ NODE_PROP_COMPATIBLE,  (1 << 2)
+# FDT stack for ndested nodes (depth <= 16)
+# save for each begin node
+# s4 = node type (e.g. memory. cpu, soc)
+# s9 = node property (e.g. device type, reg)
+# s8 = register name (e.g. reg)
+# s1 = register value lenght (e.g. 7 bytes)   
+.equ FDT_MAX_DEPTH,     16
+.equ FDT_NODE_STACK_SIZE, 32 # 4 values x 8 bytes => 32
 
 .macro PUSH reg
     addi sp, sp, -16
@@ -35,12 +67,91 @@
     addi sp, sp, 16
 .endm
 
+.macro PUSH2 reg1, reg2
+    addi sp, sp, -16
+    sd \reg1, 8(sp)
+    sd \reg2, 0(sp)
+.endm
+.macro POP2 reg1, reg2
+    ld \reg1, 8(sp)
+    ld \reg2, 0(sp)
+    addi sp, sp, 16
+.endm
+.macro PUSH4 reg1, reg2, reg3, reg4
+    addi sp, sp, -32
+    sd \reg1, 24(sp)
+    sd \reg2, 16(sp)
+    sd \reg3, 8(sp)
+    sd \reg4, 0(sp)
+.endm
+.macro POP4 reg1, reg2, reg3, reg4
+    ld \reg1, 24(sp)
+    ld \reg2, 16(sp)
+    ld \reg3, 8(sp)
+    ld \reg4, 0(sp)
+    addi sp, sp, 32
+.endm
+
+
+# 8-byte firmware variable named dtb_ptr, stored in .bss.
+# is 8 bytes aligned because it represents a 64bit address
+.bss
+.balign 8
+dtb_ptr:
+    .space 8 # Reserve 8 bytes of memory for this label
+dtb_node_stack:
+    .space 32*16    # 4 values x 8 bytes => 32
+dtb_context:
+    dtb_context_base:
+        .space 8
+    dtb_context_struct_base:
+        .space 8
+    dtb_context_struct_size:
+        .space 8
+    dtb_context_strings_base:
+        .space 8
+    dtb_context_strings_size:
+        .space 8
+    dtb_context_boot_hart:
+        .space 8
+
+platform_info:
+    platform_dtb:
+        .space 8
+
+    platform_ram_base:
+        .space 8
+
+    platform_ram_size:
+        .space 8
+
+    platform_uart_base:
+        .space 8
+
+    platform_mtime:
+        .space 8
+
+    platform_mtimecmp:
+        .space 8
+
+    platform_hart_count:
+        .space 8
+
+.section .rodata
+    str_memory:
+        .asciz "memory"
+    str_device_type:
+        .asciz "device_type"
+    str_reg:
+        .asciz "reg"
+
 .text
 _start:
+    mv s2, a1 # QEMU keeps DTB address in reg a1 TODO check if needed
 
     # Must determine which Machine Hart ID win hart lottery 
-    #csrr t0, mhartid
-    #bnez t0, multi_hart_init # Jump tot init multi hart, temp only 0 exist
+    csrr t0, mhartid
+    bnez t0, multi_hart_init # Jump to init multi hart, decision is hart0 inits the stack
 
     # init the stack pointer
     la sp, _stack_top
@@ -48,10 +159,27 @@ _start:
     # init RAM with zero
     jal ra, init_ram
 
+    # Now RAM is init, move the DTB to variable
+    la t0, dtb_ptr # t0 = &dtb_ptr | t0 = address OF the variable
+    sd s2, 0(t0)   # t0 (&dtb_ptr) = s2 => after store dtb_ptr has the address of s2 (or a1 original)
+
     # Configure M-mode trap_handler
     la t0, trap_handler
     csrw mtvec, t0 # 0x305 mtvec MRW Machine Trap-Handler Base Address
 
+    # DTB - The Devicetree Blob
+    # - Search and validate DTB
+    # - At this stage interrupts are disabled
+    # - Exceptions are enabled (can trigger illegal instruction, load access fault, misaligned load, etc.) 
+    jal ra, dtb_validate
+    # DTB header validation complete, output is stored in a0 as a standard approach
+    li   t0, DTB_OK
+    bgtu a0, t0, uart_dtb_failure # if a0 > DTB_OK then send a message to a screen or other device
+    # Start context init; dtb_context_init assumes tb_validate already returned DTB_OK
+    jal ra, dtb_context_init
+    # Parse Flat Devicetree
+    jal ra, dtb_context_parser
+    
     # Test Machine Timer Interrupts
     # config next timer interrupt
     jal ra, timer_set_next_interrupt # ra overwritten by new call
@@ -126,10 +254,26 @@ uart_putchar:
 
     ret # jalr x0, 0(ra)
     
+
+uart_dtb_failure:
+    # Input of DTB status in a0
+    # no output 
+    # Preserve stack pointer and a0 = DTB Status
+    PUSH2 sp, a0
+
+    la a0, _msg_dtb_fault  # Load address pointer to _msg_dtb_fault
+    jal ra, uart_putstring # Jump/Call the function and return the address to ra register
+
+    POP2 sp, a0
+    ret # jalr x0, 0(ra)
+
+_msg_dtb_fault:
+    .asciz "Device Tree Blob initialization failed. Unable to located valid DTB. "
 _msg:
     .asciz "Hello World!\n"
 
-.balign 4 # Fix for compressed instructions shifting mtvec and not triggering any int 
+.balign 4 # Fix for compressed instructions shifting mtvec and not triggering any int
+          # Its aligned by 4 bytes because its the minimum instruction size and to be div with 4 
 trap_handler:
 
     #On RV64, each register is 8 bytes:
@@ -276,6 +420,527 @@ trap_restore:
 
     mret # Return from trap
 
-# stop the program
 trap_stop:
+    # stop the program
     j trap_stop
+
+dtb_fault:
+    # If program reached here the DTB validation was not succesful
+    # Input a1 holds the status
+    # Output a0 to keep best practice standard recommendation
+    mv a0, a1
+    j dtb_restore_stack
+
+dtb_validate:
+    /* 
+    Input none, dtb_ptr can be accessed globaly
+    Output a0
+
+        a0 = 0   success
+
+        a0 = 1   invalid magic
+        a0 = 2   invalid total size
+        a0 = 3   unsupported version
+        a0 = 4   invalid structure block
+        a0 = 5   invalid strings block
+        a0 = 6   invalid reservation-map offset
+    */
+    # Save stack frame
+    # s0 = DTB base
+    # s1 = totalsize
+    # s2 = temporary persistent offset
+    PUSH4 ra, s0, s1, s2
+
+    # Validate magic param -> 0xDOODFEED
+    la t0, dtb_ptr # t0 = Address stored in dtb_ptr 
+    ld s0, 0(t0)   # s0 = DTB Base Address 
+    ld a2, 0(s0)   # a2 = DTB Magic number value
+  
+    jal ra, dtb_read_u32_big_endian
+    li t5, 0xD00DFEED
+    li a1, DTB_ERR_MAGIC    # we assume magic is invalid
+    bne a0, t5, dtb_fault   # Magic number failed
+    li a1, DTB_OK           # magic number is valid
+    
+    # Get totalsize param
+    lwu a2, 4(s0) # Load exactly 32 bits
+    jal ra, dtb_read_u32_big_endian 
+    # totalsize >= 40bytes -> rather weak check, more to be checked TODO
+    li a1, DTB_ERR_TOTALSIZE    # Assume totalsize invalid
+    li t5, 40                   # 
+    bltu a0, t5, dtb_fault       # Jump if invalid
+    li a1, DTB_OK               # totalsize if valid
+    mv s1, a0                   # save totalsize for later comparison 
+
+    # Get version param
+    lwu a2, 20(s0) # Load exactly 32 bits
+    jal ra, dtb_read_u32_big_endian
+    li a1, DTB_ERR_VERSION  # Assume version is wrong
+    li t5, 17               # DTB version 17 is valid only with this structure
+    bltu a0, t5, dtb_fault  # Jump if invalid
+    li a1, DTB_OK           # version is valid
+
+    # Get off_dt_struct param
+    lwu a2, 8(s0) # Load exactly 32 bits
+    jal ra, dtb_read_u32_big_endian
+    # off_dt_struct < totalsize 
+    li a1, DTB_ERR_STRUCT   # Assume structure block is invalid
+    bgeu a0, s1, dtb_fault  # Jump if invalid
+    li a1, DTB_OK           # valid    
+    mv s2, a0               # off_dt_struct for later use
+
+    # Get size_dt_struct param
+    lwu a2, 36(s0) # Load exactly 32 bits
+    jal ra, dtb_read_u32_big_endian   
+    # off_dt_struct + size_dt_struct <= totalsize
+    # s2            + a0             <= s1
+    li a1, DTB_ERR_STRUCT   # Assume structure block is invalid
+    li t5, 0                # init t5 temp
+    add t5, s2, a0          # keep SUM in a temp not to overwrite s2 register (offset)
+    # check for OVERFLOW -> adding 2 numbers always should result a higher number
+    bltu t5, s2, dtb_fault # total size < offset, overflow
+    bgtu t5, s1, dtb_fault  # Jump if invalid
+    li a1, DTB_OK           # valid
+
+    # Get off_dt_strings param
+    lwu a2, 12(s0) # Load exactly 32 bits
+    jal ra, dtb_read_u32_big_endian
+    # off_dt_strings < totalsize 
+    li a1, DTB_ERR_STRINGS  # Assume strings block is invalid
+    bgeu a0, s1, dtb_fault  # Jump if invalid
+    li a1, DTB_OK           # valid    
+    mv s2, a0               # off_dt_strings for later use
+
+    # Get size_dt_strings param
+    lwu a2, 32(s0) # Load exactly 32 bits
+    jal ra, dtb_read_u32_big_endian
+    # off_dt_strings + size_dt_strings <= totalsize
+    # s2            + a0             <= s1
+    li a1, DTB_ERR_STRINGS  # Assume strings block is invalid
+    li t5, 0                # init t5 temp
+    add t5, s2, a0          # keep SUM in a temp not to overwrite s2 register (offset)
+    # check for OVERFLOW -> adding 2 numbers always should result a higher number
+    bltu t5, s2, dtb_fault # total size < offset, overflow 
+    # in case no overflow, check for validation
+    bgtu t5, s1, dtb_fault   # Jump if invalid
+    li a1, DTB_OK           # valid
+
+    # Get off_mem_rsvmap param
+    lwu a2, 16(s0) # Load exactly 32 bits
+    jal ra, dtb_read_u32_big_endian
+    # off_mem_rsvmap < totalsize
+    li a1, DTB_ERR_RSVMAP   # Assume reserve memory block is invalid
+    bgeu a0, s1, dtb_fault  # Jump if invalid
+    li a1, DTB_OK           # valid    
+
+    # Get last_comp_version param
+    lwu a2, 24(s0) # Load exactly 32 bits
+    jal ra, dtb_read_u32_big_endian
+    li a1, DTB_ERR_VERSION  # Assume version is wrong
+    li t5, 17-1             # version target 17-1 = 16 supported according to standard
+    bltu a0, t5, dtb_fault  # jump is invalid
+    li a1, DTB_OK            # valid
+
+    # Get boot_cpuid_phys param
+    lwu a2, 28(s0) # Load exactly 32 bits
+    jal ra, dtb_read_u32_big_endian
+    #  a0 # TODO Not sure how to validate CPU cores in header
+
+    li a1, DTB_OK # not to be overwritten by boot_cpuid_phys jump
+    mv a0, a1
+    j dtb_restore_stack
+
+dtb_restore_stack:
+    POP4 ra, s0, s1, s2
+    ret
+
+dtb_read_u32_big_endian:
+    # Input a2
+    # Output a0
+    li t3, 0
+    li t0, 2
+    1: #
+        #or t3, t3, t1
+        li t1, 0
+        andi t1, a2, 0xFF
+        srli a2,a2, 8
+        andi t2, a2, 0xFF
+        #slli a2, a2, 8    
+        slli t1, t1, 8 
+        or t1, t1, t2
+        or t3, t3, t1
+        addi t0, t0, -1
+        beqz t0, 1f # Branch if not 0    
+        slli t3, t3, 16
+        srli a2,a2, 8 
+        bnez t0, 1b # Branch if not 01:    
+        
+    1:
+        mv a0, t3
+        ret
+
+dtb_read_u64_big_endian_cells:
+    # Input     a0 = address of first cell
+    # Output    a0 = result
+
+    # assumption the FTB has 2 cells
+    PUSH4 ra, s0, s1, s2
+    mv s0, a0                                # save input in s0
+    lwu a2, 0(a0)                            # upper 32 bits
+    jal ra, dtb_read_u32_big_endian
+    mv s1, a0
+
+    lwu a2, 4(s0)                            # lower 32 bits
+    jal ra, dtb_read_u32_big_endian
+    slli s1, s1, 32
+    or a0, a0, s1 
+    # final output in a0
+    POP4 ra, s0, s1, s2
+    ret
+
+
+dtb_context_init:
+    # Input none
+    # Output a0
+    # uses dtb_ptr (contains the original DTB address)
+    # uses dtb_read_u32_big_endian function
+
+    # Save stack frame
+    # ra = return address
+    PUSH ra
+
+    # save DTB base address from dtb_ptr in in dtb_context_base
+    la t0, dtb_ptr              #  t0 = addres of dtb_ptr
+    ld t1, 0(t0)                #  t1 = dtb_ptr
+
+    la t0, dtb_context_base     #  t0 = addres dtb_context_base
+    sd t1, 0(t0)                #  dtb_context_base = dtb_ptr
+
+    # save  dtb_context_struct_base 
+    # dtb_context_struct_base =  dtb_context_base + off_dt_struct
+    # Get off_dt_struct param
+    lwu a2, 8(t1) # Load exactly 32 bits
+    jal ra, dtb_read_u32_big_endian
+    la t1,  dtb_context_base    # get the address of dtb_context_base
+    ld t2, 0(t1)                # load the actual value stored at dtb_context_base 
+    add a0, a0, t2
+    la t0, dtb_context_struct_base
+    sd a0, 0(t0) 
+    
+    # save dtb_context_struct_size
+    # dtb_context_struct_size = size_dt_struct
+    # Get size_dt_struct param
+    la t1,  dtb_context_base    # get the address of dtb_context_base
+    ld t2, 0(t1)                # load the actual value stored at dtb_context_base 
+    lwu a2, 36(t2) # Load exactly 32 bits
+    jal ra, dtb_read_u32_big_endian   
+    la t1,  dtb_context_struct_size     # get the address of dtb_context_struct_size
+    sd a0, 0(t1)                        # save the actual value at dtb_context_struct_size 
+
+    # save dtb_context_strings_base
+    # dtb_context_strings_base = dtb_context_base + off_dt_strings
+    # Get off_dt_strings param
+    la t1, dtb_context_base         # get the address of dtb_context_base
+    ld t2, 0(t1)                    # load the actual value stored at dtb_context_base
+    lwu a2, 12(t2) # Load exactly 32 bits
+    jal ra, dtb_read_u32_big_endian
+    la t1,  dtb_context_base    # get the address of dtb_context_base
+    ld t2, 0(t1)                # load the actual value stored at dtb_context_base 
+    add a0, a0, t2
+    la t0, dtb_context_strings_base
+    sd a0, 0(t0) 
+
+    # save dtb_context_strings_size
+    # dtb_context_strings_size = size_dt_strings
+    # Get size_dt_strings param
+    la t1,  dtb_context_base    # get the address of dtb_context_base
+    ld t2, 0(t1)                # load the actual value stored at dtb_context_base 
+    lwu a2, 32(t2) # Load exactly 32 bits
+    jal ra, dtb_read_u32_big_endian   
+    la t1,  dtb_context_strings_size     # get the address of dtb_context_strings_size
+    sd a0, 0(t1)                        # save the actual value at dtb_context_strings_size
+
+    # save dtb_context_boot_hart
+    # Get boot_cpuid_phys param
+    la t1,  dtb_context_base            # get the address of dtb_context_base
+    ld t2, 0(t1)                        # load the actual value stored at dtb_context_base 
+    lwu a2, 28(t2)                      # Load exactly 32 bits
+    jal ra, dtb_read_u32_big_endian
+    la t1,  dtb_context_boot_hart       # get the address of dtb_context_boot_hart
+    sd a0, 0(t1)                        # save boot hart
+
+    POP ra
+    ret # jalr x0, 0(ra) 
+
+
+dtb_context_parser:
+    # Flat Devicetree https://devicetree-specification.readthedocs.io/en/stable/flattened-format.html
+    # Read the structure block
+    #   The structure block is a sequence of 32-bit big-endian tokens and all blocked are 4-byte boundary aligned 
+    #   Formed from 5 tokens: 
+    #       - FDT_BEGIN_NODE    1
+    #       - FDT_END_NODE      2
+    #       - FDT_PROP          3
+    #       - FDT_NOP           4
+    #       - FDT_END           9
+
+    # save stack frame
+    # ra = return address
+    # s0 = current token address
+    # s1 = len of property value
+    # s2 = property name offset
+    # s3 = struct tree depth
+    # s4 = FTB node type
+    # s9 = Node Property device type
+    # s10 = temporary pointer for the current depth used in node stack
+    PUSH4 ra, s0, s1, s2
+    PUSH4 s3, s4, s8, s9
+    PUSH s10 
+
+    # Start from dtb_context_struct_base
+    la t1,  dtb_context_struct_base     # get the address of dtb_context_struct_base
+    ld t2, 0(t1)                        # load the actual value stored at dtb_context_struct_base 
+
+    mv s0, t2                           # s0 is current token address
+    li s3, 0                            # s3 is the struct tree depth
+    li s10, 0                           # temporary pointer for the current depth used in node stack
+
+# 1st loop to check for end of structure
+_fdt_struct_start:
+
+    # read byte token
+    lwu a2, 0(s0)
+    jal ra, dtb_read_u32_big_endian
+
+    # check if FDT_END
+    li t0, FDT_END
+    beq t0, a0, _fdt_struct_end
+    
+    # check for FDT_END_NODE 
+    li t0, FDT_END_NODE
+    beq t0, a0, _fdt_struct_end_node
+
+    # check for FDT_PROP
+    li t0, FDT_PROP
+    beq t0, a0, _fdt_struct_prop
+
+    # check for FDT_NOP
+    li t0, FDT_NOP
+    beq t0, a0, _fdt_struct_nop
+
+    # check for FDT_BEGIN_NODE
+    li t0, FDT_BEGIN_NODE
+    beq t0, a0, _fdt_struct_begin 
+    j _fdt_struct_end
+
+    # 2nd loop FDT_BEGIN_NODE until FDT_END_NODE
+    _fdt_struct_begin:
+        # begin reading from next 4 bytes
+        addi s0, s0, 4
+        addi s3, s3, 1          # increment a tree node has been identified
+        # Check maximum depth reached
+        li t0, FDT_MAX_DEPTH
+        bgeu s3, t0, _fdt_parser_fault
+
+        la   s10, dtb_node_stack
+        slli t0, s3, 5
+        add  s10, s10, t0
+        # Initialize clean context
+        sd zero,  0(s10)        # node type = NODE_UNKNOWN
+        sd zero,  8(s10)        # property flags = 0
+        sd zero, 16(s10)        # reg pointer = 0
+        sd zero, 24(s10)        # reg length = 0
+
+        li s4, NODE_UNKNOWN     # node type init with unknown until properties are checked 
+        li s9, 0                # property type init
+        li s8, 0
+        li s1, 0
+
+        1: 
+            lbu t0, 0(s0) # check 1st byte -> root node name = " "
+            # if byte is null " " 
+            beqz t0, 1f
+            addi s0, s0, 1
+            j 1b
+        1:
+            # skip terminating NULL
+            addi s0, s0, 1
+
+        addi s0, s0, 3      # force 4-byte aligned
+        li t0, -4
+        and s0, s0, t0
+
+        j _fdt_struct_start
+
+    _fdt_struct_prop:
+        # +0x00   FDT_PROP = 3       4 bytes, big-endian
+        # +0x04   len                4 bytes, big-endian
+        # +0x08   nameoff            4 bytes, big-endian
+        # +0x0C   property data      len bytes
+        #         padding            until 4-byte alignment
+
+        # property token reached, begin reading from next 4 bytes
+        addi s0, s0, 4          # skip FDT_PROP itself  
+        lwu a2, 0(s0)                           # len in big-endian
+        jal ra, dtb_read_u32_big_endian
+        mv s1, a0                               # save number of bytes in property data in s1
+    
+        # Read property name offset
+        lwu a2, 4(s0)                           # name offset
+        jal ra, dtb_read_u32_big_endian
+        mv s2, a0                               # save offset into strings block
+        
+        # Resolve property name                             
+        la t0, dtb_context_strings_base
+        ld t0, 0(t0)
+        add t0, t0, s2                          # t0 property name address = dtb_context_strings_base + nameoff           
+    
+        # Property value
+        addi t1, s0, 8
+        # t0 = address of property name 
+        # t1 = address of property value
+        # s1 = length of property value
+        mv s7, t0                   # t0, t1 will be destroyed as temp
+        mv s8, t1
+                
+        # check if node type is memory
+        la s5, str_device_type
+        mv s6, s7
+        jal ra, str_compare         # check if property name is device_type
+        bnez a0, 3f
+        la s5, str_memory           # check if property value is memory
+        mv s6, s8
+        jal ra, str_compare
+        bnez a0, 3f
+        # when code reach this point the device_type = memory
+            li s4, NODE_MEMORY
+            ori s9, s9, NODE_PROP_DEVICE_TYPE
+
+            sd s4, 0(s10)
+            sd s9, 8(s10)
+        3:
+        # check for property name = "reg"
+        la s5, str_reg
+        mv s6, s7
+        jal ra, str_compare
+        bnez a0, 4f
+        # property name = reg
+            ori s9, s9, NODE_PROP_REG
+            sd s9,  8(s10)
+            sd s8, 16(s10)
+            sd s1, 24(s10)
+        4:
+        # property data is variable so next token is s0 = s0 + s1
+        addi s0, s0, 8
+        add s0, s0, s1
+        # align due to variable size
+        addi s0, s0, 3
+        li t0, -4
+        and s0, s0, t0
+
+        j _fdt_struct_start
+
+    _fdt_struct_nop:
+        j _fdt_struct_next_token
+
+    _fdt_struct_end_node:
+        beqz s3, _fdt_parser_fault      # fault if depth s3 = 0, only at end 
+
+        ld s4,  0(s10)
+        ld s9,  8(s10)
+        ld s8, 16(s10)
+        ld s1, 24(s10)
+        
+        # check if node is memory
+        li t0, NODE_MEMORY
+        bne s4, t0, 1f
+        # check if property name = reg
+        andi t0, s9, NODE_PROP_REG
+        beqz t0, _fdt_parser_fault          # if reg was not found its a faulty DTB configuration
+        # 
+        # SUCCESS
+        # 
+        # s4 = NODE_MEMORY
+        # s8 = address of reg data
+        # s1 = length of reg data
+        #
+        # decode RAM base + size.
+        #j _fdt_memory_complete
+        mv a0, s8
+        jal ra, dtb_read_u64_big_endian_cells
+
+        # save RAM base in platform_ram_base
+        la t0, platform_ram_base
+        sd a0, 0(t0)
+
+        # go next 8 bytes to get memory size
+        addi s8, s8, 8
+        mv a0, s8
+        jal ra, dtb_read_u64_big_endian_cells
+        # save RAM memory size in platform_ram_size
+        la t0, platform_ram_size
+        sd a0, 0(t0)
+
+        1:
+            # clear s4 and s9
+            li s4, NODE_UNKNOWN
+            li s9, 0
+
+            addi s3, s3, -1                 # decrement tree depth
+            la   s10, dtb_node_stack
+            slli t0, s3, 5
+            add  s10, s10, t0
+
+            j _fdt_struct_next_token
+
+    _fdt_struct_next_token:
+        addi s0, s0, 4
+        j _fdt_struct_start
+
+    _fdt_struct_end:
+        bnez s3, _fdt_parser_fault      # reached end of FTD
+        li a0, 0                        # According to ABI convention a0 = output, 0 - success
+
+        POP s10
+        POP4 s3, s4, s8, s9
+        POP4 ra, s0, s1, s2
+        ret
+
+    _fdt_parser_fault:
+        j stop 
+
+    str_compare:
+        # a5 input pointer to str1
+        # a6 input pointer to str2
+        # a0 = output
+        
+        # init output with fault
+        li a0, 1
+        1: 
+            lbu t0, 0(s5)               # check one byte 
+            lbu t1, 0(s6)               # check one byte
+            bne t0, t1, str_compare_failed # if t0 != t1 str_compare_failed             
+            # if byte is null " " 
+            beqz t0, 1f
+
+            # increment next character
+            addi s5, s5, 1
+            addi s6, s6, 1
+
+            j 1b
+        1:
+            # string compare successful
+            li a0, 0
+            j str_compare_ret
+
+        str_compare_ret:
+            ret
+        
+        str_compare_failed:
+            j str_compare_ret
+
+_debug:
+    ret
+    #j _debug
+_debug2:
+    j _debug
