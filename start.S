@@ -216,9 +216,21 @@ _start:
     jal ra, dtb_context_init
     # Parse Flat Devicetree
     jal ra, dtb_context_parser
+
+    # TEST platform_hart_index
+    li a0, 2
+    jal ra, platform_hart_index
+
+    li a0, 4
+    jal ra, platform_hart_index
     
+    li a0, 9
+    jal ra, platform_hart_index
+
     # Test Machine Timer Interrupts
     # config next timer interrupt
+    la a0, platform_timebase_frequency
+    ld a0, 0(a0)
     jal ra, timer_set_next_interrupt # ra overwritten by new call
 
     # Enable Machine Timer Interrupts
@@ -246,6 +258,56 @@ stop:
 multi_hart_init:
     wfi # Wait for Interrupt
     j multi_hart_init
+
+platform_hart_index:
+    # Input:
+    #   a0 = hart ID
+    #
+    # Output:
+    #   a0 = hart index
+    #
+    # If not found:
+    #   a0 = -1
+    # Goal: search in platform_hart_ids for hart ID and if found return the index
+    la t0, platform_hart_ids
+    # now t0 = start of array
+    # get platform_hart_count
+    la t1, platform_hart_count
+    ld t1, 0(t1)
+    # now t1 = number of hart IDs
+    # init counter 
+    li t2, 0
+    # init byte address offset
+    li t4, 0
+    # address of current hard ID with offset
+    mv t5, t0
+    _loop:
+        # compare if a0 = current hart ID
+        ld t3, 0(t5)
+        beq a0, t3, 1f
+
+        # increase counter and try again
+        addi t2, t2, 1
+        # before try again check if maximum is not exceeded
+        bgeu t2, t1, 2f # index >= count -> not found
+        
+        # next hart ID = base address + 8-byte offset * t2
+        
+        slli t4, t2, 3  # t4 = t2 * 8 (2^3)
+        add t5, t0, t4
+
+        j _loop
+
+        1:
+        # hard ID found 
+        mv a0, t2
+        j 3f
+        2:
+        li a0, -1
+        j 3f
+
+        3:
+        ret
 
 init_ram:
     # t0 - current address
@@ -423,26 +485,30 @@ trap_interrupt_unknown:
 
 trap_interrupt_timer:
     # config next timer interrupt
+    la a0, platform_timebase_frequency
+    ld a0, 0(a0)
     jal ra, timer_set_next_interrupt # ra overwritten by new call
     j trap_restore
 
 timer_set_next_interrupt:
     /* Interrupt M-Mode Timer config */
+    # Input a0 = delay in timer ticks
+    mv t3, a0                       # save request delay 
     #li t0, MTIME
     la t0, platform_mtime           # go to address
     ld t0, 0(t0)                    # load value from that address
 
-    ld a0, 0(t0)                    # Read current MTIME
+    ld t4, 0(t0)                    # Read current MTIME
 
     #li t2, 100000 # addi only has 12-bit, pseudo li used to hold upper bits, however a 3rd register is needed
-    la t1, platform_timebase_frequency
-    ld t2, 0(t1)    # according to timebase_frequency this is 10,000,000 ticks = 1s; timebase-frequency = 10,000,000 ticks/second
-    add a0, a0, t2
+    #la t1, platform_timebase_frequency
+    #ld t2, 0(t1)    # according to timebase_frequency this is 10,000,000 ticks = 1s; timebase-frequency = 10,000,000 ticks/second
+    add t4, t4, t3
 
     #li t0, MTIMECMP
     la t0, platform_mtimecmp        # t0 = &platform_mtimecmp
     ld t0, 0(t0)                    # t0 = 0x02004000 
-    sd a0, 0(t0)                    # MTIMECMP = current MTIME + timebase_frequency
+    sd t4, 0(t0)                    # MTIMECMP = current MTIME + requested delay in ticks
     ret
 
 trap_interrupt_stop:
@@ -585,12 +651,13 @@ dtb_validate:
     bltu a0, t5, dtb_fault  # jump is invalid
     li a1, DTB_OK            # valid
 
-    # Get boot_cpuid_phys param
+    # Get boot_cpuid_phys param -> moved to dtb_context_init
+    /*
     lwu a2, 28(s0) # Load exactly 32 bits
     jal ra, dtb_read_u32_big_endian
     la t0, dtb_context_boot_hart
     sd a0, 0(t0)
-
+    */
     li a1, DTB_OK # not to be overwritten by boot_cpuid_phys jump
     mv a0, a1
     j dtb_restore_stack
@@ -754,435 +821,452 @@ dtb_context_parser:
     li s5, 0                            # inherited #address-cells
     li s6, 0                            # inherited #size-cells
 
-# 1st loop to check for end of structure
-_fdt_struct_start:
+    # 1st loop to check for end of structure
+    _fdt_struct_start:
 
-    # read byte token
-    lwu a2, 0(s0)
-    jal ra, dtb_read_u32_big_endian
-
-    # check if FDT_END
-    li t0, FDT_END
-    beq t0, a0, _fdt_struct_end
-    
-    # check for FDT_END_NODE 
-    li t0, FDT_END_NODE
-    beq t0, a0, _fdt_struct_end_node
-
-    # check for FDT_PROP
-    li t0, FDT_PROP
-    beq t0, a0, _fdt_struct_prop
-
-    # check for FDT_NOP
-    li t0, FDT_NOP
-    beq t0, a0, _fdt_struct_nop
-
-    # check for FDT_BEGIN_NODE
-    li t0, FDT_BEGIN_NODE
-    beq t0, a0, _fdt_struct_begin 
-    j _fdt_parser_fault
-
-    # 2nd loop FDT_BEGIN_NODE until FDT_END_NODE
-    _fdt_struct_begin:
-        # begin reading from next 4 bytes
-        addi s0, s0, 4
-
-        # save parent address cells and size cells before moving to a new node
-        # jump in case node is root as it has no parent
-        beqz s3, 1f
-        /* use a different approach to read offset = stack_size bytes
-        ld s5, 32(s10)          # s5 = address size of parent
-        ld s6, 40(s10)          # s6 = size cell of parent
-        j 2f
-        1:
-            # root
-            li s5, 0
-            li s6, 0
-        2: */ 
-        1:
-        addi s3, s3, 1          # increment a tree node has been identified
-        # Check maximum depth reached
-        li t0, FDT_MAX_DEPTH
-        bgeu s3, t0, _fdt_parser_fault
-
-        li t0, FDT_NODE_STACK_SIZE          # stack size for 1 node
-        mul t0, t0, s3                      # stack node tree = 1 node memory * tree depth
-        la  s10, dtb_node_stack
-        add  s10, s10, t0
-        # Initialize clean context
-        sd zero,  0(s10)        # node type = NODE_UNKNOWN
-        sd zero,  8(s10)        # property flags = 0
-        sd zero, 16(s10)        # reg pointer = 0
-        sd zero, 24(s10)        # reg length = 0
-        sd zero, 32(s10)        # address size = 0
-        sd zero, 40(s10)        # size cell = 0 
-
-        li s4, NODE_UNKNOWN     # node type init with unknown until properties are checked 
-        li s9, 0                # property type init
-        li s8, 0
-        li s1, 0
-
-        # check if node type is cpus - its only done based on property name
-        la a0, str_cpus
-        mv a1, s0
-        PUSH ra # TODO check if this is needed
-        jal ra, str_compare         # check if property name is cpus
-        POP ra
-        bnez a0, 1f
-        li s4, NODE_CPUS
-        sd s4, 0(s10)
-
-        1: 
-            # move past node name
-            lbu t0, 0(s0) # check 1st byte -> root node name = " "
-            # if byte is null " " 
-            beqz t0, 1f
-            addi s0, s0, 1
-            j 1b
-        1:
-            # skip terminating NULL
-            addi s0, s0, 1
-
-        addi s0, s0, 3      # force 4-byte aligned
-        li t0, -4
-        and s0, s0, t0
-
-        j _fdt_struct_start
-
-    _fdt_struct_prop:
-        # +0x00   FDT_PROP = 3       4 bytes, big-endian
-        # +0x04   len                4 bytes, big-endian
-        # +0x08   nameoff            4 bytes, big-endian
-        # +0x0C   property data      len bytes
-        #         padding            until 4-byte alignment
-
-        # property token reached, begin reading from next 4 bytes
-        addi s0, s0, 4          # skip FDT_PROP itself  
-        lwu a2, 0(s0)                           # len in big-endian
+        # read byte token
+        lwu a2, 0(s0)
         jal ra, dtb_read_u32_big_endian
-        mv s1, a0                               # save number of bytes in property data in s1
-    
-        # Read property name offset
-        lwu a2, 4(s0)                           # name offset
-        jal ra, dtb_read_u32_big_endian
-        mv s2, a0                               # save offset into strings block
+
+        # check if FDT_END
+        li t0, FDT_END
+        beq t0, a0, _fdt_struct_end
         
-        # Resolve property name                             
-        la t0, dtb_context_strings_base
-        ld t0, 0(t0)
-        add t0, t0, s2                          # t0 property name address = dtb_context_strings_base + nameoff           
-    
-        # Property value
-        addi t1, s0, 8
-        # t0 = address of property name 
-        # t1 = address of property value
-        # s1 = length of property value
-        mv s7, t0                   # t0, t1 will be destroyed as temp
-        mv s8, t1
+        # check for FDT_END_NODE 
+        li t0, FDT_END_NODE
+        beq t0, a0, _fdt_struct_end_node
+
+        # check for FDT_PROP
+        li t0, FDT_PROP
+        beq t0, a0, _fdt_struct_prop
+
+        # check for FDT_NOP
+        li t0, FDT_NOP
+        beq t0, a0, _fdt_struct_nop
+
+        # check for FDT_BEGIN_NODE
+        li t0, FDT_BEGIN_NODE
+        beq t0, a0, _fdt_struct_begin 
+        j _fdt_parser_fault
+
+        # 2nd loop FDT_BEGIN_NODE until FDT_END_NODE
+        _fdt_struct_begin:
+            # begin reading from next 4 bytes
+            addi s0, s0, 4
+
+            # save parent address cells and size cells before moving to a new node
+            # jump in case node is root as it has no parent
+            beqz s3, 1f
+            /* use a different approach to read offset = stack_size bytes
+            ld s5, 32(s10)          # s5 = address size of parent
+            ld s6, 40(s10)          # s6 = size cell of parent
+            j 2f
+            1:
+                # root
+                li s5, 0
+                li s6, 0
+            2: */ 
+            1:
+            addi s3, s3, 1          # increment a tree node has been identified
+            # Check maximum depth reached
+            li t0, FDT_MAX_DEPTH
+            bgeu s3, t0, _fdt_parser_fault
+
+            li t0, FDT_NODE_STACK_SIZE          # stack size for 1 node
+            mul t0, t0, s3                      # stack node tree = 1 node memory * tree depth
+            la  s10, dtb_node_stack
+            add  s10, s10, t0
+            # Initialize clean context
+            sd zero,  0(s10)        # node type = NODE_UNKNOWN
+            sd zero,  8(s10)        # property flags = 0
+            sd zero, 16(s10)        # reg pointer = 0
+            sd zero, 24(s10)        # reg length = 0
+            sd zero, 32(s10)        # address size = 0
+            sd zero, 40(s10)        # size cell = 0 
+
+            li s4, NODE_UNKNOWN     # node type init with unknown until properties are checked 
+            li s9, 0                # property type init
+            li s8, 0
+            li s1, 0
+
+            # check if node type is cpus - its only done based on property name
+            la a0, str_cpus
+            mv a1, s0
+            PUSH ra # TODO check if this is needed
+            jal ra, str_compare         # check if property name is cpus
+            POP ra
+            bnez a0, 1f
+            li s4, NODE_CPUS
+            sd s4, 0(s10)
+
+            1: 
+                # move past node name
+                lbu t0, 0(s0) # check 1st byte -> root node name = " "
+                # if byte is null " " 
+                beqz t0, 1f
+                addi s0, s0, 1
+                j 1b
+            1:
+                # skip terminating NULL
+                addi s0, s0, 1
+
+            addi s0, s0, 3      # force 4-byte aligned
+            li t0, -4
+            and s0, s0, t0
+
+            j _fdt_struct_start
+
+        _fdt_struct_prop:
+            # +0x00   FDT_PROP = 3       4 bytes, big-endian
+            # +0x04   len                4 bytes, big-endian
+            # +0x08   nameoff            4 bytes, big-endian
+            # +0x0C   property data      len bytes
+            #         padding            until 4-byte alignment
+
+            # property token reached, begin reading from next 4 bytes
+            addi s0, s0, 4          # skip FDT_PROP itself  
+            lwu a2, 0(s0)                           # len in big-endian
+            jal ra, dtb_read_u32_big_endian
+            mv s1, a0                               # save number of bytes in property data in s1
         
-        # check if property name = timebase-frequency
-        la a0, str_timebase_frequency
-        mv a1, s7
-        jal ra, str_compare
-        bnez a0, 7f
-        # when code reach this point the cpus = "timebase-frequency"
-            ori s9, s9, NODE_PROP_TIMEBASE_FREQ
-            sd s9, 8(s10)
-            sd s8, 16(s10)
-            sd s1, 24(s10)
-        7:
-        # check if node type is memory
-        la a0, str_device_type
-        mv a1, s7
-        jal ra, str_compare         # check if property name is device_type
-        bnez a0, 3f
-        # --------------------------
-        la a0, str_memory           # check if property value is memory
-        mv a1, s8
-        jal ra, str_compare
-        bnez a0, 3f
-        # when code reach this point the device_type = memory
-            li s4, NODE_MEMORY
-            ori s9, s9, NODE_PROP_DEVICE_TYPE
-
-            sd s4, 0(s10)
-            sd s9, 8(s10)
-        # ---------------------------
-        3:
-        la a0, str_cpu           # check if property value is cpu
-        mv a1, s8
-        jal ra, str_compare
-        bnez a0, 3f
-        # when code reach this point the device_type = "cpu"
-            li s4, NODE_CPU
-            ori s9, s9, NODE_PROP_CPU
-
-            sd s4, 0(s10)
-            sd s9, 8(s10)
-        3:
-        # check for property name = "reg"
-        la a0, str_reg
-        mv a1, s7
-        jal ra, str_compare
-        bnez a0, 4f
-        # property name = reg
-            ori s9, s9, NODE_PROP_REG
-            sd s9,  8(s10)
-            sd s8, 16(s10)
-            sd s1, 24(s10)
-        4:
-        # check node property "compatible" used for serial config
-        la a0, str_compatible
-        mv a1, s7
-        jal ra, str_compare         # 
-        bnez a0, 5f
-        la a0, str_ns16550a           # check if property value is "ns16550a"
-        mv a1, s8
-        jal ra, str_compare
-        bnez a0, 6f
-        # when code reach this point the compatible = "ns16550a"
-            # property name = compatible
-            li s4, NODE_UART
-            ori s9, s9, NODE_PROP_COMPATIBLE
-            sd s4, 0(s10)
-            sd s9,  8(s10)
-        6:
-            # check for compatible = "riscv,clint0"
-            la a0, str_timer_clint          
-            mv a1, s8
-            jal ra, str_compare
-            bnez a0, 5f
-            5:
-            la a0, str_timer_clint_sifive          
-            mv a1, s8
-            jal ra, str_compare
-            bnez a0, 5f
-            li s4, NODE_TIMER
-            ori s9, s9, NODE_PROP_COMPATIBLE
-            sd s4, 0(s10)
-            sd s9,  8(s10)
-
-           
+            # Read property name offset
+            lwu a2, 4(s0)                           # name offset
+            jal ra, dtb_read_u32_big_endian
+            mv s2, a0                               # save offset into strings block
             
-    
-        5: 
-        la a0, str_address_cells
-        mv a1, s7
-        jal ra, str_compare         # 
-        bnez a0, 8f
-        ori s9, s9, NODE_PROP_ADDRESS_CELLS
-        sd s9, 8(s10)               # save property flags
-        #sd s8, 16(s10)              # save address of property value -> used for reg pointer
-        #sd s1, 24(s10)              # save len of property value     -> used for reg len
-        li t0, 4                    # one 32-bit FDT cell according to standard so always read 4 bytes from this address
-        bne s1, t0, _fdt_parser_fault
-        lwu a2, 0(s8)               # load lowert 32bits only since property length is 4-bytes
-        jal ra, dtb_read_u32_big_endian
-        # a0 contains the decoded address cells
-        sd a0, 32(s10)              # save number of address cells children use.
-
-        #j _debug                    
-        8:
-        la a0, str_size_cells
-        mv a1, s7
-        jal ra, str_compare         # 
-        bnez a0, 8f
-        ori s9, s9, NODE_PROP_SIZE_CELLS
-        sd s9, 8(s10)               # save property flags
-        #sd s8, 16(s10)              # save address of property value -> used for reg pointer
-        #sd s1, 24(s10)              # save len of property value     -> used for reg len
-        li t0, 4                    # one 32-bit FDT cell according to standard so always read 4 bytes from this address
-        bne s1, t0, _fdt_parser_fault
-        lwu a2, 0(s8)               # load lowert 32bits only since property length is 4-bytes
-        jal ra, dtb_read_u32_big_endian
-        # a0 contains the decoded size cells
-        sd a0, 40(s10)              # save number of size cells the child use          
+            # Resolve property name                             
+            la t0, dtb_context_strings_base
+            ld t0, 0(t0)
+            add t0, t0, s2                          # t0 property name address = dtb_context_strings_base + nameoff           
         
+            # Property value
+            addi t1, s0, 8
+            # t0 = address of property name 
+            # t1 = address of property value
+            # s1 = length of property value
+            mv s7, t0                   # t0, t1 will be destroyed as temp
+            mv s8, t1
+            
+            # check if property name = timebase-frequency
+            la a0, str_timebase_frequency
+            mv a1, s7
+            jal ra, str_compare
+            bnez a0, 7f
+            # when code reach this point the cpus = "timebase-frequency"
+                ori s9, s9, NODE_PROP_TIMEBASE_FREQ
+                sd s9, 8(s10)
+                sd s8, 16(s10)
+                sd s1, 24(s10)
+            7:
+            # check if node type is memory
+            la a0, str_device_type
+            mv a1, s7
+            jal ra, str_compare         # check if property name is device_type
+            bnez a0, 3f
+            # --------------------------
+            la a0, str_memory           # check if property value is memory
+            mv a1, s8
+            jal ra, str_compare
+            bnez a0, 3f
+            # when code reach this point the device_type = memory
+                li s4, NODE_MEMORY
+                ori s9, s9, NODE_PROP_DEVICE_TYPE
+
+                sd s4, 0(s10)
+                sd s9, 8(s10)
+            # ---------------------------
+            3:
+            la a0, str_cpu           # check if property value is cpu
+            mv a1, s8
+            jal ra, str_compare
+            bnez a0, 3f
+            # when code reach this point the device_type = "cpu"
+                li s4, NODE_CPU
+                ori s9, s9, NODE_PROP_CPU
+
+                sd s4, 0(s10)
+                sd s9, 8(s10)
+            3:
+            # check for property name = "reg"
+            la a0, str_reg
+            mv a1, s7
+            jal ra, str_compare
+            bnez a0, 4f
+            # property name = reg
+                ori s9, s9, NODE_PROP_REG
+                sd s9,  8(s10)
+                sd s8, 16(s10)
+                sd s1, 24(s10)
+            4:
+            # check node property "compatible" used for serial config
+            la a0, str_compatible
+            mv a1, s7
+            jal ra, str_compare         # 
+            bnez a0, 5f
+            la a0, str_ns16550a           # check if property value is "ns16550a"
+            mv a1, s8
+            jal ra, str_compare
+            bnez a0, 6f
+            # when code reach this point the compatible = "ns16550a"
+                # property name = compatible
+                li s4, NODE_UART
+                ori s9, s9, NODE_PROP_COMPATIBLE
+                sd s4, 0(s10)
+                sd s9,  8(s10)
+            6:
+                # check for compatible = "riscv,clint0"
+                la a0, str_timer_clint          
+                mv a1, s8
+                jal ra, str_compare
+                bnez a0, 5f
+                5:
+                la a0, str_timer_clint_sifive          
+                mv a1, s8
+                jal ra, str_compare
+                bnez a0, 5f
+                li s4, NODE_TIMER
+                ori s9, s9, NODE_PROP_COMPATIBLE
+                sd s4, 0(s10)
+                sd s9,  8(s10)
+
+            
+                
         
-        #j _debug
-        
-        8:
-#_debug_test:
-        # next token
-        # property data is variable so next token is s0 = s0 + s1
-        addi s0, s0, 8
-        add s0, s0, s1
-        # align due to variable size
-        addi s0, s0, 3
-        li t0, -4
-        and s0, s0, t0
+            5: 
+            la a0, str_address_cells
+            mv a1, s7
+            jal ra, str_compare         # 
+            bnez a0, 8f
+            ori s9, s9, NODE_PROP_ADDRESS_CELLS
+            sd s9, 8(s10)               # save property flags
+            #sd s8, 16(s10)              # save address of property value -> used for reg pointer
+            #sd s1, 24(s10)              # save len of property value     -> used for reg len
+            li t0, 4                    # one 32-bit FDT cell according to standard so always read 4 bytes from this address
+            bne s1, t0, _fdt_parser_fault
+            lwu a2, 0(s8)               # load lowert 32bits only since property length is 4-bytes
+            jal ra, dtb_read_u32_big_endian
+            # a0 contains the decoded address cells
+            sd a0, 32(s10)              # save number of address cells children use.
 
-        j _fdt_struct_start
+            #j _debug                    
+            8:
+            la a0, str_size_cells
+            mv a1, s7
+            jal ra, str_compare         # 
+            bnez a0, 8f
+            ori s9, s9, NODE_PROP_SIZE_CELLS
+            sd s9, 8(s10)               # save property flags
+            #sd s8, 16(s10)              # save address of property value -> used for reg pointer
+            #sd s1, 24(s10)              # save len of property value     -> used for reg len
+            li t0, 4                    # one 32-bit FDT cell according to standard so always read 4 bytes from this address
+            bne s1, t0, _fdt_parser_fault
+            lwu a2, 0(s8)               # load lowert 32bits only since property length is 4-bytes
+            jal ra, dtb_read_u32_big_endian
+            # a0 contains the decoded size cells
+            sd a0, 40(s10)              # save number of size cells the child use          
+            
+            
+            #j _debug
+            
+            8:
+    #_debug_test:
+            # next token
+            # property data is variable so next token is s0 = s0 + s1
+            addi s0, s0, 8
+            add s0, s0, s1
+            # align due to variable size
+            addi s0, s0, 3
+            li t0, -4
+            and s0, s0, t0
 
-    _fdt_struct_nop:
-        j _fdt_struct_next_token
+            j _fdt_struct_start
 
-    _fdt_struct_end_node:
-        beqz s3, _fdt_parser_fault      # fault if depth s3 = 0, only at end 
+        _fdt_struct_nop:
+            j _fdt_struct_next_token
 
-        ld s4,  0(s10)
-        ld s9,  8(s10)
-        ld s8, 16(s10)
-        ld s1, 24(s10)                          # total byte length of the current reg property
-        # get address-cells and size-cells of parent - stack offset
-        
-        li t0, 0
-        addi t0, s10, -FDT_NODE_STACK_SIZE      # t0 = s10 - FDT_NODE_STACK_SIZE to reach previous saved bytes
-        ld s5, 32(t0)                           # parent #address-cells 
-        ld s6, 40(t0)                           # parent #size-cells
+        _fdt_struct_end_node:
+            beqz s3, _fdt_parser_fault      # fault if depth s3 = 0, only at end 
 
-        
-        # node type = memory
-        li t0, NODE_MEMORY
-        bne s4, t0, 1f
-        # check if property name = reg
-        andi t0, s9, NODE_PROP_REG
-        beqz t0, _fdt_parser_fault          # if reg was not found its a faulty DTB configuration
-        # 
-        # SUCCESS
-        # 
-        # s4 = NODE_MEMORY
-        # s8 = address of reg data
-        # s1 = length of reg data
-        # s9 = property flags 
-        #
-        # decode RAM base + size.
-        mv a0, s8                            # use child REG pointer
-        mv a1, s5                            # use parent #address-cells
-        jal ra, _fdt_struct_read_cells        # a0 keeps result   
+            ld s4,  0(s10)
+            ld s9,  8(s10)
+            ld s8, 16(s10)
+            ld s1, 24(s10)                          # total byte length of the current reg property
+            # get address-cells and size-cells of parent - stack offset
+            
+            li t0, 0
+            addi t0, s10, -FDT_NODE_STACK_SIZE      # t0 = s10 - FDT_NODE_STACK_SIZE to reach previous saved bytes
+            ld s5, 32(t0)                           # parent #address-cells 
+            ld s6, 40(t0)                           # parent #size-cells
 
-        # save RAM base in platform_ram_base
-        la t0, platform_ram_base
-        sd a0, 0(t0)
+            
+            # node type = memory
+            li t0, NODE_MEMORY
+            bne s4, t0, 1f
+            # check if property name = reg
+            andi t0, s9, NODE_PROP_REG
+            beqz t0, _fdt_parser_fault          # if reg was not found its a faulty DTB configuration
+            # 
+            # SUCCESS
+            # 
+            # s4 = NODE_MEMORY
+            # s8 = address of reg data
+            # s1 = length of reg data
+            # s9 = property flags 
+            #
+            # decode RAM base + size.
+            mv a0, s8                            # use child REG pointer
+            mv a1, s5                            # use parent #address-cells
+            jal ra, _fdt_struct_read_cells        # a0 keeps result   
 
-        # go next 4 or 8 bytes to get memory size depending on the number of cells
-        /*           ADDRESS                     SIZE
-                cell 0    cell 1            cell 2    cell 3
-                [4 bytes] [4 bytes]         [4 bytes] [4 bytes]
+            # save RAM base in platform_ram_base
+            # validate reg len => reg len s1 = (s5 +s6) * 4 bytes
+            add t0, s5, s6
+            slli t0, t0, 2  # no. cells * 4 bytes
+            bltu s1, t0, _fdt_parser_fault  
 
-                <----- s5 = 2 ----->        <----- s6 = 2 ----->
-                <---------------- s1 = 16 bytes ---------------->
-      */
-        slli t0, s5, 2      # t0 = s5 * 4bytes
-        add s8, s8, t0
-        mv a0, s8
-        mv a1, s6                            # use parent #size-cells
-        jal ra, _fdt_struct_read_cells        # a0 keeps result
-        # save RAM memory size in platform_ram_size
-        la t0, platform_ram_size
-        sd a0, 0(t0)
-
-        1:
-            # Check for UART Node
-            li t0, NODE_UART                                        # load for comparison
-            bne s4, t0, 2f                                          # compare if node is UART type
-            li t0, NODE_PROP_COMPATIBLE | NODE_PROP_REG             # load for comparison
-            and t1, s9, t0                                          # check for property flags
-            bne t1, t0, _fdt_parser_fault                           
-            /*
-                UART reg:
-
-                [address cells] [size cells]
-                    ↑              ↑
-                UART_BASE      region size
-            */
-            mv a0, s8                                               # use child REG pointer
-            mv a1, s5                                               # use parent #address-cells
-            jal ra, _fdt_struct_read_cells                          # a0 keeps result                   
-            la t0, platform_uart_base                               # store UART base address
+            la t0, platform_ram_base
             sd a0, 0(t0)
 
-            2:
-                # Check for Timer Node
-                li t0, NODE_TIMER                                       # load for comparison
-                bne s4, t0, 3f                                          # compare if node is Timer type
+            # go next 4 or 8 bytes to get memory size depending on the number of cells
+            /*           ADDRESS                     SIZE
+                    cell 0    cell 1            cell 2    cell 3
+                    [4 bytes] [4 bytes]         [4 bytes] [4 bytes]
+
+                    <----- s5 = 2 ----->        <----- s6 = 2 ----->
+                    <---------------- s1 = 16 bytes ---------------->
+        */
+            slli t0, s5, 2      # t0 = s5 * 4bytes
+            add s8, s8, t0
+            mv a0, s8
+            mv a1, s6                            # use parent #size-cells
+            jal ra, _fdt_struct_read_cells        # a0 keeps result
+            # save RAM memory size in platform_ram_size
+            la t0, platform_ram_size
+            sd a0, 0(t0)
+
+            1:
+                # Check for UART Node
+                li t0, NODE_UART                                        # load for comparison
+                bne s4, t0, 2f                                          # compare if node is UART type
                 li t0, NODE_PROP_COMPATIBLE | NODE_PROP_REG             # load for comparison
                 and t1, s9, t0                                          # check for property flags
                 bne t1, t0, _fdt_parser_fault                           
-                mv a0, s8                                               # prepare input for call
+                /*
+                    UART reg:
+
+                    [address cells] [size cells]
+                        ↑              ↑
+                    UART_BASE      region size
+                */
+                # validate reg len => reg len s1 = (s5 +s6) * 4 bytes
+                add t0, s5, s6
+                slli t0, t0, 2  # no. cells * 4 bytes
+                bltu s1, t0, _fdt_parser_fault 
+                mv a0, s8                                               # use child REG pointer
                 mv a1, s5                                               # use parent #address-cells
-                jal ra, _fdt_struct_read_cells                          # a0 keeps result 
-                # a0 contains CLINT base
-                li t0, MTIMECMP_OFFSET    
-                add t0, t0, a0
-                # check for OVERFLOW -> adding 2 numbers always should result a higher number
-                bltu t0, a0, _fdt_parser_fault # total size < offset, overflow
-                la t1, platform_mtimecmp
-                sd t0, 0(t1)
-                li t0, MTIME_OFFSET
-                add t0, t0, a0
-                bltu t0, a0, _fdt_parser_fault
-                la t1, platform_mtime
-                sd t0, 0(t1)
-   
-                3:
-                    # check for cpus node
-                    li t0, NODE_CPUS
-                    bne s4, t0, 4f
-                    li t0, NODE_PROP_TIMEBASE_FREQ
-                    and t1, s9, t0
-                    bne t1, t0, _fdt_parser_fault
-                    # this is fixed and does not require REG handling by #address-cells or #size-cells so check for 32-bit size
-                    li t0, 4
-                    bne s1, t0, _fdt_parser_fault
-                    lwu a2, 0(s8) # load lower 32bits only since property length is 4-bytes 
-                    jal ra, dtb_read_u32_big_endian
-                    # a0 contains the DTB timebase-frequency
-                    la t0, platform_timebase_frequency
-                    sd a0, 0(t0)
-            4:
-            /* 
-                check for CPU node 
-                /cpus                         ← container mapped to NODE_CPUS
-                    #address-cells
-                    #size-cells
-                    timebase-frequency
+                jal ra, _fdt_struct_read_cells                          # a0 keeps result                   
+                la t0, platform_uart_base                               # store UART base address
+                sd a0, 0(t0)
 
-                    cpu@0                     ← actual CPU mapped to NODE_CPU
-                        device_type = "cpu"
-                        reg = <0>
+                2:
+                    # Check for Timer Node
+                    li t0, NODE_TIMER                                       # load for comparison
+                    bne s4, t0, 3f                                          # compare if node is Timer type
+                    li t0, NODE_PROP_COMPATIBLE | NODE_PROP_REG             # load for comparison
+                    and t1, s9, t0                                          # check for property flags
+                    bne t1, t0, _fdt_parser_fault     
+                    # validate reg len => reg len s1 = (s5 +s6) * 4 bytes
+                    add t0, s5, s6
+                    slli t0, t0, 2  # no. cells * 4 bytes
+                    bltu s1, t0, _fdt_parser_fault                       
+                    mv a0, s8                                               # prepare input for call
+                    mv a1, s5                                               # use parent #address-cells
+                    jal ra, _fdt_struct_read_cells                          # a0 keeps result 
+                    # a0 contains CLINT base
+                    li t0, MTIMECMP_OFFSET    
+                    add t0, t0, a0
+                    # check for OVERFLOW -> adding 2 numbers always should result a higher number
+                    bltu t0, a0, _fdt_parser_fault # total size < offset, overflow
+                    la t1, platform_mtimecmp
+                    sd t0, 0(t1)
+                    li t0, MTIME_OFFSET
+                    add t0, t0, a0
+                    bltu t0, a0, _fdt_parser_fault
+                    la t1, platform_mtime
+                    sd t0, 0(t1)
+    
+                    3:
+                        # check for cpus node
+                        li t0, NODE_CPUS
+                        bne s4, t0, 4f
+                        li t0, NODE_PROP_TIMEBASE_FREQ
+                        and t1, s9, t0
+                        bne t1, t0, _fdt_parser_fault
+                        # this is fixed and does not require REG handling by #address-cells or #size-cells so check for 32-bit size
+                        li t0, 4
+                        bne s1, t0, _fdt_parser_fault
+                        lwu a2, 0(s8) # load lower 32bits only since property length is 4-bytes 
+                        jal ra, dtb_read_u32_big_endian
+                        # a0 contains the DTB timebase-frequency
+                        la t0, platform_timebase_frequency
+                        sd a0, 0(t0)
+                4:
+                /* 
+                    check for CPU node 
+                    /cpus                         ← container mapped to NODE_CPUS
+                        #address-cells
+                        #size-cells
+                        timebase-frequency
 
-                    cpu@1
-                        device_type = "cpu"
-                        reg = <1>
-            */
-            li t0, NODE_CPU
-            bne s4, t0, 4f
-            li t0, NODE_PROP_CPU | NODE_PROP_REG
-            and t1, s9, t0                                          # check for property flags
-            bne t1, t0, _fdt_parser_fault
-            mv a0, s8                                               # use child REG pointer
-            mv a1, s5                                               # use parent #address-cells
-            jal ra, _fdt_struct_read_cells                          # a0 = hart ID
-            
-            la t0, platform_hart_count
-            ld t1, 0(t0)                                            # t1 = current number of discovered harts
+                        cpu@0                     ← actual CPU mapped to NODE_CPU
+                            device_type = "cpu"
+                            reg = <0>
 
-            li t2, PLATFORM_MAX_HARTS                               # validate max
-            bgeu t1, t2, _fdt_parser_fault
+                        cpu@1
+                            device_type = "cpu"
+                            reg = <1>
+                */
+                li t0, NODE_CPU
+                bne s4, t0, 4f
+                li t0, NODE_PROP_CPU | NODE_PROP_REG
+                and t1, s9, t0                                          # check for property flags
+                bne t1, t0, _fdt_parser_fault
+                # validate reg len => reg len s1 = (s5 +s6) * 4 bytes
+                add t0, s5, s6
+                slli t0, t0, 2  # no. cells * 4 bytes
+                bltu s1, t0, _fdt_parser_fault 
+                mv a0, s8                                               # use child REG pointer
+                mv a1, s5                                               # use parent #address-cells
+                jal ra, _fdt_struct_read_cells                          # a0 = hart ID
+                
+                la t0, platform_hart_count
+                ld t1, 0(t0)                                            # t1 = current number of discovered harts
 
-            la t3, platform_hart_ids                                # platform_hart_ids[platform_hart_count] = hart ID
-            slli t4, t1, 3                                          # t3 is starting of array in memory and to skip to number of count => index * 8 bytes
-            add  t3, t3, t4                                         # t4 = t1 << 3 and jumps the start t3 = t3 base + t4 bytes offset  
-            sd a0, 0(t3)                                            # platform_hart_ids[t0] = a0
-            
-            addi t1, t1, 1                                          # increment and store number of harts
-            sd t1, 0(t0)
+                li t2, PLATFORM_MAX_HARTS                               # validate max
+                bgeu t1, t2, _fdt_parser_fault
 
-            j _debug
-            _debug_test:
-            4:
-            # clear s4 and s9
-            li s4, NODE_UNKNOWN
-            li s9, 0
+                la t3, platform_hart_ids                                # platform_hart_ids[platform_hart_count] = hart ID
+                slli t4, t1, 3                                          # t3 is starting of array in memory and to skip to number of count => index * 8 bytes
+                add  t3, t3, t4                                         # t4 = t1 << 3 and jumps the start t3 = t3 base + t4 bytes offset  
+                sd a0, 0(t3)                                            # platform_hart_ids[t0] = a0
+                
+                addi t1, t1, 1                                          # increment and store number of harts
+                sd t1, 0(t0)
 
-            addi s3, s3, -1                 # decrement tree depth
-            li t0, FDT_NODE_STACK_SIZE
-            mul t0, t0, s3
-            la   s10, dtb_node_stack
-            add  s10, s10, t0
+                #j _debug
+                #_debug_test:
+                4:
+                # clear s4 and s9
+                li s4, NODE_UNKNOWN
+                li s9, 0
 
-            j _fdt_struct_next_token
+                addi s3, s3, -1                 # decrement tree depth
+                li t0, FDT_NODE_STACK_SIZE
+                mul t0, t0, s3
+                la   s10, dtb_node_stack
+                add  s10, s10, t0
+
+                j _fdt_struct_next_token
 
     _fdt_struct_read_cells:
        # Input:
@@ -1259,7 +1343,7 @@ _fdt_struct_start:
             j str_compare_ret
 
 _debug:
-    j _debug_test
+    #j _debug_test
     #j _debug
 _debug2:
     j _debug
