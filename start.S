@@ -75,42 +75,44 @@ Offset   Value   Meaning
 +40      2       #size-cells
  */
 .equ FDT_MAX_DEPTH,     16
-.equ FDT_NODE_STACK_SIZE, 48 # 6 values x 8 bytes => 48
-.equ PLATFORM_MAX_HARTS, 256
+.equ FDT_NODE_STACK_SIZE, 48    # 6 values x 8 bytes => 48
+.equ PLATFORM_MAX_HARTS, 256    # Assume a max 256 hart hardware 
+.equ HART_STACK_SIZE, 4096      # Set a fixed ammount of stack for each hart 
 
-.macro PUSH reg
-    addi sp, sp, -16
-    sd \reg, 8(sp)
-.endm
-.macro POP reg
-    ld \reg, 8(sp)
-    addi sp, sp, 16
-.endm
+# MACRO segment
+    .macro PUSH reg
+        addi sp, sp, -16
+        sd \reg, 8(sp)
+    .endm
+    .macro POP reg
+        ld \reg, 8(sp)
+        addi sp, sp, 16
+    .endm
 
-.macro PUSH2 reg1, reg2
-    addi sp, sp, -16
-    sd \reg1, 8(sp)
-    sd \reg2, 0(sp)
-.endm
-.macro POP2 reg1, reg2
-    ld \reg1, 8(sp)
-    ld \reg2, 0(sp)
-    addi sp, sp, 16
-.endm
-.macro PUSH4 reg1, reg2, reg3, reg4
-    addi sp, sp, -32
-    sd \reg1, 24(sp)
-    sd \reg2, 16(sp)
-    sd \reg3, 8(sp)
-    sd \reg4, 0(sp)
-.endm
-.macro POP4 reg1, reg2, reg3, reg4
-    ld \reg1, 24(sp)
-    ld \reg2, 16(sp)
-    ld \reg3, 8(sp)
-    ld \reg4, 0(sp)
-    addi sp, sp, 32
-.endm
+    .macro PUSH2 reg1, reg2
+        addi sp, sp, -16
+        sd \reg1, 8(sp)
+        sd \reg2, 0(sp)
+    .endm
+    .macro POP2 reg1, reg2
+        ld \reg1, 8(sp)
+        ld \reg2, 0(sp)
+        addi sp, sp, 16
+    .endm
+    .macro PUSH4 reg1, reg2, reg3, reg4
+        addi sp, sp, -32
+        sd \reg1, 24(sp)
+        sd \reg2, 16(sp)
+        sd \reg3, 8(sp)
+        sd \reg4, 0(sp)
+    .endm
+    .macro POP4 reg1, reg2, reg3, reg4
+        ld \reg1, 24(sp)
+        ld \reg2, 16(sp)
+        ld \reg3, 8(sp)
+        ld \reg4, 0(sp)
+        addi sp, sp, 32
+    .endm
 
 
 # 8-byte firmware variable named platform_dtb_ptr, stored in .bss.
@@ -157,6 +159,8 @@ platform_info:
         .space 8
     platform_hart_ids:
         .space 8*PLATFORM_MAX_HARTS
+platform_ready:
+    .space 8
 .section .rodata
     str_memory:
         .asciz "memory"
@@ -190,7 +194,7 @@ _start:
     csrr t0, mhartid
     bnez t0, multi_hart_init # Jump to init multi hart, decision is hart0 inits the stack
 
-    # init the stack pointer
+    # init the themporary boot stack pointer
     la sp, _stack_top
 
     # init RAM with zero
@@ -217,15 +221,17 @@ _start:
     # Parse Flat Devicetree
     jal ra, dtb_context_parser
 
-    # TEST platform_hart_index
-    li a0, 2
+    # DTB parsing finished.
+    # platform_hart_ids[] and platform_hart_count are now valid.
+    csrr t0, mhartid
     jal ra, platform_hart_index
-
-    li a0, 4
-    jal ra, platform_hart_index
-    
-    li a0, 9
-    jal ra, platform_hart_index
+    li t0, -1
+    beq a0, t0, stop                    # boot hart was not discovered
+    jal ra, platform_hart_stack
+    li t0, -1
+    beq a0, t0, stop                    # stack mapping failed
+    # Assign the stack pointer to the boot hart
+    mv sp, a0
 
     # Test Machine Timer Interrupts
     # config next timer interrupt
@@ -239,6 +245,12 @@ _start:
     # Enable global interrupts in M-mode
     li t0, 0x8 # bit 3 is mstatus.MIE 
     csrs mstatus, t0 # Set mstatus.MIE = 1 to enable global interrupts 
+
+    # Set Firmware READY flag 
+    fence rw, rw                # Synchronization between cores in multi‑core systems, make sure all cores see boot sequence so far 
+    li t0, 1
+    la t1, platform_ready
+    sd t0, 0(t1)
 
     # Start firmware    
     # Send data via a0 register using a function
@@ -256,8 +268,58 @@ stop:
     j stop
 
 multi_hart_init:
-    wfi # Wait for Interrupt
-    j multi_hart_init
+    
+    _loop_until_ready:
+        la t1, platform_ready
+        ld t0, 0(t1)
+        beqz t0, _loop_until_ready
+j _debug
+_debug_test:
+        # platform discovery finalized
+        csrr a0, mhartid
+        jal ra, platform_hart_index
+        li t0, -1
+        beq a0, t0, _loop_park                    
+        jal ra, platform_hart_stack
+        li t0, -1
+        beq a0, t0, _loop_park                    # stack mapping failed
+        # Assign the stack pointer to the boot hart
+        mv sp, a0
+    _loop_park:
+        wfi # Wait for Interrupt
+        j multi_hart_init
+
+platform_hart_stack:
+    # Input:
+    #   a0 = hart index
+    #
+    # Output:
+    #   a0 = initial SP for that hart
+
+    # a0 = hart_stacks_lower + (hart ID index + 1) *  HART_STACK_SIZE
+
+    addi a0, a0, 1
+    li t0, HART_STACK_SIZE  
+    mul a0, a0, t0
+    la t0, hart_stacks_lower
+    add a0, a0, t0
+
+    # check for overflow
+    la t0, hart_stacks_top
+    bgt a0, t0, 1f
+    la t0, hart_stacks_lower
+    blt a0, t0, 1f
+    
+    j 2f
+
+    1:
+    # . error OVERFLOW
+    li a0, -1
+    ret
+
+    2:
+    # success
+    ret
 
 platform_hart_index:
     # Input:
@@ -1343,7 +1405,7 @@ dtb_context_parser:
             j str_compare_ret
 
 _debug:
-    #j _debug_test
+    j _debug_test
     #j _debug
 _debug2:
     j _debug
