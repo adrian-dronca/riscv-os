@@ -147,7 +147,8 @@ platform_info:
 
     platform_uart_base:
         .space 8
-
+    platform_clint_base:
+        .space 8
     platform_mtime:
         .space 8
 
@@ -159,8 +160,11 @@ platform_info:
         .space 8
     platform_hart_ids:
         .space 8*PLATFORM_MAX_HARTS
-platform_ready:
+platform_ready:     # platform structure is available 
     .space 8
+platform_hart_ready:# this specific hart can receive firmware commands/IPIs
+    .space 8 * PLATFORM_MAX_HARTS
+
 .section .rodata
     str_memory:
         .asciz "memory"
@@ -223,10 +227,11 @@ _start:
 
     # DTB parsing finished.
     # platform_hart_ids[] and platform_hart_count are now valid.
-    csrr t0, mhartid
+    csrr a0, mhartid
     jal ra, platform_hart_index
     li t0, -1
     beq a0, t0, stop                    # boot hart was not discovered
+    mv s0, a0                           # save boot hart ID
     jal ra, platform_hart_stack
     li t0, -1
     beq a0, t0, stop                    # stack mapping failed
@@ -247,10 +252,51 @@ _start:
     csrs mstatus, t0 # Set mstatus.MIE = 1 to enable global interrupts 
 
     # Set Firmware READY flag 
-    fence rw, rw                # Synchronization between cores in multi‑core systems, make sure all cores see boot sequence so far 
+    # Order preceding shared-memory accesses before platform_ready = 1.
+    fence rw, rw                # Synchronization between cores in multi‑core systems
+    
     li t0, 1
     la t1, platform_ready
     sd t0, 0(t1)
+
+    # Set inter-processor-interrupt platform_hart_ready flag
+    # Address = platform_hart_ready + index * 8
+    la t0, platform_hart_ready
+    # calculate offset based on index s0
+    slli t1, s0, 3  # offset t1 = index s0 * 8 bytes
+    add t0, t0, t1  # platform_hart_ready[index] = base + offset
+
+    # Make stack, mtvec and CSR initialization visible first
+    fence rw, w
+
+    # Write READY = 1
+    li t1, 1
+    sd t1, 0(t0)
+
+    /*
+    # calculate MSIP (Machine-Level Software Interrupt Addresses) 
+    li a0, 0
+    jal ra, clint_msip_address
+    li a0, 1
+    jal ra, clint_msip_address
+    li a0, 2
+    jal ra, clint_msip_address
+    li a0, 3
+    jal ra, clint_msip_address
+    li a0, 4
+    jal ra, clint_msip_address
+    */
+
+    # Test Machine Software Interrupt - Inter-Processor Interrupt
+    # Before sending inter-processor-interrupt check if that hartID is ready
+    li   a0, 7
+    jal  ra, hart_wait_ready
+
+    bnez a0, stop
+
+    li a0, 7
+    jal ra, hart_send_ipi 
+
 
     # Start firmware    
     # Send data via a0 register using a function
@@ -273,21 +319,89 @@ multi_hart_init:
         la t1, platform_ready
         ld t0, 0(t1)
         beqz t0, _loop_until_ready
-j _debug
-_debug_test:
+        # Acquire platform state published before platform_ready = 1.
+        fence r, rw
+
         # platform discovery finalized
         csrr a0, mhartid
         jal ra, platform_hart_index
         li t0, -1
-        beq a0, t0, _loop_park                    
+        beq a0, t0, _init_stack_fault     
+
+        # save mhartid to use it as index in platform_hart_ready
+        mv s0, a0
+
         jal ra, platform_hart_stack
         li t0, -1
-        beq a0, t0, _loop_park                    # stack mapping failed
+        beq a0, t0, _init_stack_fault                    # stack mapping failed
         # Assign the stack pointer to the boot hart
         mv sp, a0
+
+        # Configure M-mode trap_handler
+        la t0, trap_handler
+        csrw mtvec, t0 # 0x305 mtvec MRW Machine Trap-Handler Base Address
+
+        # Enable Machine level Software Interrupts -> bit 3
+        li   t0, (1 << 3)        # MSIE = bit 3
+        csrs mie, t0             # set bit, preserve existing bits
+
+        # Enable global interrupts in M-mode for this specific hart ID
+        li t0, 0x8 # bit 3 is mstatus.MIE 
+        csrs mstatus, t0 # Set mstatus.MIE = 1 to enable global interrupts 
+
+        # When a hart reaches this point it can signal its readiness
+        # Address = platform_hart_ready + index * 8
+        la t0, platform_hart_ready
+        # calculate offset based on index s0
+        slli t1, s0, 3  # offset t1 = index s0 * 8 bytes
+        add t0, t0, t1  # platform_hart_ready[index] = base + offset
+
+        # Make stack, mtvec and CSR initialization visible first
+        fence rw, w # make sure hart 2 has succesfully init status registers and enabled the interrupts and when this is observed by hart 0 it moves further
+
+        # Write READY = 1
+        li t1, 1
+        sd t1, 0(t0) 
+
     _loop_park:
         wfi # Wait for Interrupt
-        j multi_hart_init
+        j _loop_park
+
+    _init_stack_fault:
+        wfi
+        j _init_stack_fault
+
+clint_msip_address:
+    # Input:
+    #   a0 = hart ID
+    #
+    # Output:
+    #   a0 = address of MSIP register
+    #   a0 = -1 in cause of fault
+    # Current riscv,clint0 driver:
+    #   CLINT slot follows discovered hart ordering
+    PUSH ra
+
+    # MSIP address = platform_clint_base + hart_id * 4
+    jal ra, platform_hart_index     # hart ID
+    li t1, -1
+    beq a0, t1, 1f                 # unknown hart
+
+    slli a0, a0, 2  
+    
+    la t0, platform_clint_base
+    ld t0, 0(t0)
+
+    add a0, t0, a0
+    
+    POP ra
+    ret
+
+    1:
+        li a0, -1
+        POP ra
+        ret
+
 
 platform_hart_stack:
     # Input:
@@ -298,6 +412,12 @@ platform_hart_stack:
 
     # a0 = hart_stacks_lower + (hart ID index + 1) *  HART_STACK_SIZE
 
+    # invalid if index >= discovered count
+    la   t0, platform_hart_count
+    ld   t0, 0(t0)
+
+    bgeu a0, t0, 1f 
+
     addi a0, a0, 1
     li t0, HART_STACK_SIZE  
     mul a0, a0, t0
@@ -306,14 +426,14 @@ platform_hart_stack:
 
     # check for overflow
     la t0, hart_stacks_top
-    bgt a0, t0, 1f
+    bgtu a0, t0, 1f
     la t0, hart_stacks_lower
-    blt a0, t0, 1f
+    bltu a0, t0, 1f
     
     j 2f
 
     1:
-    # . error OVERFLOW
+    # . error 
     li a0, -1
     ret
 
@@ -343,6 +463,10 @@ platform_hart_index:
     li t4, 0
     # address of current hard ID with offset
     mv t5, t0
+
+    # No CPU nodes were discovered
+    beqz t1, 2f
+
     _loop:
         # compare if a0 = current hart ID
         ld t3, 0(t5)
@@ -361,13 +485,12 @@ platform_hart_index:
         j _loop
 
         1:
-        # hard ID found 
-        mv a0, t2
-        j 3f
+            # hard ID found 
+            mv a0, t2
+            j 3f
         2:
-        li a0, -1
-        j 3f
-
+            li a0, -1
+            j 3f
         3:
         ret
 
@@ -377,14 +500,14 @@ init_ram:
     la t0, _bss_start
     la t1, _bss_end
 
-_bss_loop:
-    bgeu t0, t1, init_ram_end
-    # Store 8 bytes of zero
-    sd zero, 0(t0)
-    addi t0,t0,8 # increment to the next address. because on our RV64 machine we can conveniently clear 64 bits at a time.
-    j _bss_loop
-init_ram_end:
-    ret
+    _bss_loop:
+        bgeu t0, t1, init_ram_end
+        # Store 8 bytes of zero
+        sd zero, 0(t0)
+        addi t0,t0,8 # increment to the next address. because on our RV64 machine we can conveniently clear 64 bits at a time.
+        j _bss_loop
+    init_ram_end:
+        ret
 
 uart_putstring:
     # Implementation for writting a string via UART
@@ -439,15 +562,18 @@ _msg:
 trap_handler:
 
     #On RV64, each register is 8 bytes:
-    addi sp, sp, -64 # Allocate 8 x 8 bytes
+    addi sp, sp, -80 # Allocate 9 x 8 bytes = 72 but it needs to be 16byte aligned -> 80 bytes 
     sd ra,  0(sp)
     sd t0,  8(sp)
     sd t1, 16(sp)
     sd t2, 24(sp)
+
     sd a0, 32(sp)
     sd a1, 40(sp)
+
     sd t3, 48(sp)
     sd t4, 56(sp)
+    sd t5, 64(sp)
 
     
     csrr t0, mcause # Read the cause of the trap into t0
@@ -535,6 +661,10 @@ trap_interrupt:
     slli t3, t0, 1 # Shift Left Immediate to remove bit 63 and isolate the root cause
     srli t3, t3, 1 # Shift Right Immediate to comeback to 64bit system and place the lower bits in the right position
     
+    # Test Machine software interrupt
+    li t4, TRAP_INT_SOFTWARE  # beq requires register-to-register comparison
+    beq t3, t4, trap_interrupt_software # if root-cause is 3 then its a software interrupt
+
     # Test Machine Timer Interrupt
     li t4, TRAP_INT_MACHINE_TIMER  # beq requires register-to-register comparison
     beq t3, t4, trap_interrupt_timer # if root-cause is 7 then its a timer interrupt
@@ -544,6 +674,78 @@ trap_interrupt:
 
 trap_interrupt_unknown:
     j trap_interrupt_unknown    
+
+trap_interrupt_software:
+    # 
+    csrr a0, mhartid
+    jal  ra, clint_msip_address
+    # a0 = ddress of this hart's MSIP
+    li   t0, -1
+    beq  a0, t0, trap_interrupt_unknown
+    # clear this hart's MSIP or it will enter a loop of interrupts
+    sw zero, 0(a0)
+
+    j trap_restore
+
+hart_wait_ready:
+    # Input:
+    #   a0 = target hart ID
+    #
+    # Output:
+    #   a0 = 0  ready
+    #   a0 = -1 unknown hart
+
+    PUSH ra
+
+    jal  ra, platform_hart_index
+
+    li   t0, -1
+    beq  a0, t0, 2f
+
+    la   t0, platform_hart_ready
+    slli t1, a0, 3
+    add  t0, t0, t1
+
+    1:
+        ld   t1, 0(t0)
+        beqz t1, 1b
+
+        # Acquire the writes made before the secondary published READY
+        fence r, rw
+
+        li   a0, 0
+        POP  ra
+        ret
+
+    2:
+        li   a0, -1
+        POP  ra
+        ret
+
+hart_send_ipi:
+    # Input:
+    #   a0 = target hart ID
+    #
+    # Output:
+    #   a0 = 0  success
+    #   a0 = -1 invalid/unsupported hart
+    PUSH ra
+    jal  ra, clint_msip_address
+    # a0 = ddress of target hart's MSIP
+    li t0, -1
+    beq a0, t0, 1f
+    # Write at the target MSIP value 1 to generate an interrupt on that hart
+    li t0, 1
+    sw t0, 0(a0) # sw - 32bit , sd - 64bit
+
+    li a0, 0
+    j 2f
+    
+    1:
+        li a0, -1
+    2:
+    POP ra
+    ret
 
 trap_interrupt_timer:
     # config next timer interrupt
@@ -584,11 +786,15 @@ trap_restore:
     ld t0,  8(sp)
     ld t1, 16(sp)
     ld t2, 24(sp)
+
     ld a0, 32(sp)
     ld a1, 40(sp)
+
     ld t3, 48(sp)
     ld t4, 56(sp)
-    addi sp, sp, 64 # Deallocate 8 x 8 bytes as it needs to be 16bytes aligned
+    ld t5, 64(sp)
+
+    addi sp, sp, 80
 
     mret # Return from trap
 
@@ -1076,7 +1282,8 @@ dtb_context_parser:
                 sd s4, 0(s10)
                 sd s9,  8(s10)
             6:
-                # check for compatible = "riscv,clint0"
+                # check for compatible = "riscv,clint0" or "sifive,clint0"
+                /*
                 la a0, str_timer_clint          
                 mv a1, s8
                 jal ra, str_compare
@@ -1085,15 +1292,25 @@ dtb_context_parser:
                 la a0, str_timer_clint_sifive          
                 mv a1, s8
                 jal ra, str_compare
+                bnez a0, 5f */
+                mv a0, s8
+                mv a1, s1
+                la a2, str_timer_clint
+                jal ra, dtb_stringlist_contains
+                beqz a0, 6f
+
+                mv a0, s8
+                mv a1, s1
+                la a2, str_timer_clint_sifive 
+                jal ra, dtb_stringlist_contains
                 bnez a0, 5f
+
+                6:
                 li s4, NODE_TIMER
                 ori s9, s9, NODE_PROP_COMPATIBLE
                 sd s4, 0(s10)
-                sd s9,  8(s10)
-
-            
-                
-        
+                sd s9,  8(s10)                 
+ 
             5: 
             la a0, str_address_cells
             mv a1, s7
@@ -1244,7 +1461,11 @@ dtb_context_parser:
                     mv a0, s8                                               # prepare input for call
                     mv a1, s5                                               # use parent #address-cells
                     jal ra, _fdt_struct_read_cells                          # a0 keeps result 
-                    # a0 contains CLINT base
+                    la t0, platform_clint_base
+                    sd a0, 0(t0)
+                    #j _debug
+                    #_debug_test:
+                    # a0 contains CLINT base       
                     li t0, MTIMECMP_OFFSET    
                     add t0, t0, a0
                     # check for OVERFLOW -> adding 2 numbers always should result a higher number
@@ -1256,7 +1477,7 @@ dtb_context_parser:
                     bltu t0, a0, _fdt_parser_fault
                     la t1, platform_mtime
                     sd t0, 0(t1)
-    
+                    
                     3:
                         # check for cpus node
                         li t0, NODE_CPUS
@@ -1312,8 +1533,8 @@ dtb_context_parser:
                 add  t3, t3, t4                                         # t4 = t1 << 3 and jumps the start t3 = t3 base + t4 bytes offset  
                 sd a0, 0(t3)                                            # platform_hart_ids[t0] = a0
                 
-                addi t1, t1, 1                                          # increment and store number of harts
-                sd t1, 0(t0)
+                addi t1, t1, 1                                          # increment and store number of harts 
+                sd t1, 0(t0)                                            # platform_hart_count
 
                 #j _debug
                 #_debug_test:
@@ -1372,6 +1593,62 @@ dtb_context_parser:
     _fdt_parser_fault:
         j stop 
 
+    dtb_stringlist_contains:
+        # a0 = property data pointer
+        # a1 = property length
+        # a2 = string we want to find
+        #
+        # output:
+        # a0 =  0   if found
+        # a0 = -1   if not found
+        
+        # t0 max string = a0 + a1
+        add t0, a0, a1
+        
+        # init index byte 
+        li t2, 0
+        li a6, 0
+        mv t6, a0
+        mv t5, a2
+
+        # asume a0 = -1
+        li a0, -1
+
+        _loop_str:
+            # t1 current byte must not exceed max string
+            add t1, t6, t2
+            bgeu t1, t0, _loop_str_end
+
+            # begin to compare byte by byte
+            add t3, t6, t2
+            lbu t3, 0(t3)               # check one byte 
+
+            add t4, t5, a6
+            lbu t4, 0(t4)               # check one byte
+
+            bne t3, t4, 1f              # if t0 != t1 str_compare_failed             
+            # if byte is null " " 
+            beqz t3, 2f
+
+            #  char are equal
+            addi t2, t2, 1
+            addi a6, a6, 1
+
+            j _loop_str
+
+            1:
+                # try until end of property data pointer
+                addi t2, t2, 1
+                li a6, 0
+                j _loop_str
+
+            2:  
+                li a0, 0
+                j _loop_str_end
+
+        _loop_str_end:
+            ret
+
     str_compare:
         # a0 input pointer to str1
         # a1 input pointer to str2
@@ -1405,7 +1682,7 @@ dtb_context_parser:
             j str_compare_ret
 
 _debug:
-    j _debug_test
+    #j _debug_test
     #j _debug
 _debug2:
     j _debug
