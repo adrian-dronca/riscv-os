@@ -19,13 +19,14 @@
 # 7  = Machine timer interrupt
 # 9  = Supervisor external interrupt
 # 11 = Machine external interrupt
-.equ TRAP_INT_SOFTWARE, 3
-.equ TRAP_INT_MACHINE_TIMER, 7
+.equ TRAP_INT_SOFTWARE,         3
+.equ TRAP_INT_MACHINE_TIMER,    7
 .equ TRAP_INT_MACHINE_EXTERNAL, 11
 
 # List of invalid exceptions
 .equ TRAP_EXCEPTION_ILLEGAL_INSTRUCTION, 2
 .equ TRAP_EXCEPTION_BREAKPOINT,          3
+.equ TRAP_EXCEPTION_S_ECALL,             9
 .equ TRAP_EXCEPTION_M_ECALL,            11
 # List of invalid Device Tree Blob
 .equ DTB_OK,                0
@@ -74,10 +75,24 @@ Offset   Value   Meaning
 +32      2       #address-cells
 +40      2       #size-cells
  */
-.equ FDT_MAX_DEPTH,     16
-.equ FDT_NODE_STACK_SIZE, 48    # 6 values x 8 bytes => 48
-.equ PLATFORM_MAX_HARTS, 256    # Assume a max 256 hart hardware 
-.equ HART_STACK_SIZE, 4096      # Set a fixed ammount of stack for each hart 
+.equ FDT_MAX_DEPTH,         16
+.equ FDT_NODE_STACK_SIZE,   48          # 6 values x 8 bytes => 48
+.equ PLATFORM_MAX_HARTS,    256         # Assume a max 256 hart hardware 
+.equ HART_STACK_SIZE,       4096        # Set a fixed ammount of stack for each hart 
+.equ TRAP_FRAME_SIZE,       256         # save entire context w/o ra and sp
+
+# IPC Mailbox - Inter-Processor Command Mailbox 
+# Send data between tasks in a shared memory  
+# https://docs.riscv.org/reference/sbi/v3.0/ext-hsm.html - Hart State Management
+# SBI Supervisor Binary Interface - Hart State Management states
+.equ HART_STATE_STARTED,          0
+.equ HART_STATE_STOPPED,          1
+.equ HART_STATE_START_PENDING,    2
+.equ HART_STATE_STOP_PENDING,     3
+.equ HART_STATE_SUSPENDED,        4
+.equ HART_STATE_SUSPEND_PENDING,  5
+.equ HART_STATE_RESUME_PENDING,   6
+
 
 # MACRO segment
     .macro PUSH reg
@@ -113,7 +128,79 @@ Offset   Value   Meaning
         ld \reg4, 0(sp)
         addi sp, sp, 32
     .endm
+    .macro SAVE_TRAP_CONTEXT
+        sd ra,   0(sp)
+        sd gp,   8(sp)
+        sd tp,  16(sp)
 
+        sd t0,  24(sp)
+        sd t1,  32(sp)
+        sd t2,  40(sp)
+        sd t3,  48(sp)
+        sd t4,  56(sp)
+        sd t5,  64(sp)
+        sd t6,  72(sp)
+
+        sd s0,  80(sp)
+        sd s1,  88(sp)
+        sd s2,  96(sp)
+        sd s3, 104(sp)
+        sd s4, 112(sp)
+        sd s5, 120(sp)
+        sd s6, 128(sp)
+        sd s7, 136(sp)
+        sd s8, 144(sp)
+        sd s9, 152(sp)
+        sd s10,160(sp)
+        sd s11,168(sp)
+
+        sd a0, 176(sp)
+        sd a1, 184(sp)
+        sd a2, 192(sp)
+        sd a3, 200(sp)
+        sd a4, 208(sp)
+        sd a5, 216(sp)
+        sd a6, 224(sp)
+        sd a7, 232(sp)
+
+        # 240(sp) optionally stores interrupted S-mode SP
+        # 248(sp) reserved
+    .endm
+    .macro RESTORE_TRAP_CONTEXT
+        ld ra,   0(sp)
+        ld gp,   8(sp)
+        ld tp,  16(sp)
+
+        ld t0,  24(sp)
+        ld t1,  32(sp)
+        ld t2,  40(sp)
+        ld t3,  48(sp)
+        ld t4,  56(sp)
+        ld t5,  64(sp)
+        ld t6,  72(sp)
+
+        ld s0,  80(sp)
+        ld s1,  88(sp)
+        ld s2,  96(sp)
+        ld s3, 104(sp)
+        ld s4, 112(sp)
+        ld s5, 120(sp)
+        ld s6, 128(sp)
+        ld s7, 136(sp)
+        ld s8, 144(sp)
+        ld s9, 152(sp)
+        ld s10,160(sp)
+        ld s11,168(sp)
+
+        ld a0, 176(sp)
+        ld a1, 184(sp)
+        ld a2, 192(sp)
+        ld a3, 200(sp)
+        ld a4, 208(sp)
+        ld a5, 216(sp)
+        ld a6, 224(sp)
+        ld a7, 232(sp)
+    .endm
 
 # 8-byte firmware variable named platform_dtb_ptr, stored in .bss.
 # is 8 bytes aligned because it represents a 64bit address
@@ -160,10 +247,20 @@ platform_info:
         .space 8
     platform_hart_ids:
         .space 8*PLATFORM_MAX_HARTS
-platform_ready:     # platform structure is available 
+platform_ready:                 # platform structure is available 
     .space 8
-platform_hart_ready:# this specific hart can receive firmware commands/IPIs
+platform_hart_ready:            # this specific hart can receive firmware commands/IPIs
     .space 8 * PLATFORM_MAX_HARTS
+platform_hart_state:            # Implements standard SBI (Supervisor Binary Interface) for HSM (Hart State Management) 
+    .space 8 * PLATFORM_MAX_HARTS
+platform_hart_start_addr:       # starting point of execution PC for each hart
+    .space 8 * PLATFORM_MAX_HARTS
+platform_hart_start_opaque:    # Opaque Data shared between tasks 
+    .space 8 * PLATFORM_MAX_HARTS
+.balign 16
+s_mode_test_stack:
+    .space 4096
+s_mode_test_stack_top:
 
 .section .rodata
     str_memory:
@@ -225,18 +322,28 @@ _start:
     # Parse Flat Devicetree
     jal ra, dtb_context_parser
 
+    # HSM init all discovered harts with HART_STATE_STOPPED
+    jal ra, platform_hart_states_init
+    bnez a0, stop                       # SBI init failed
+
     # DTB parsing finished.
     # platform_hart_ids[] and platform_hart_count are now valid.
     csrr a0, mhartid
     jal ra, platform_hart_index
     li t0, -1
     beq a0, t0, stop                    # boot hart was not discovered
-    mv s0, a0                           # save boot hart ID
+    mv s0, a0                           # save boot hart index
     jal ra, platform_hart_stack
     li t0, -1
     beq a0, t0, stop                    # stack mapping failed
     # Assign the stack pointer to the boot hart
     mv sp, a0
+    # set boot hart to HART_STATE_STARTED 
+    la t0, platform_hart_state
+    li t1, HART_STATE_STARTED
+    slli t3, s0, 3                  # offset t3 = index * 8
+    add t5, t0, t3                  # platform_hart_state[boot hart index] = HART_STATE_STARTED
+    sd t1, 0(t5)
 
     # Test Machine Timer Interrupts
     # config next timer interrupt
@@ -297,6 +404,20 @@ _start:
     li a0, 7
     jal ra, hart_send_ipi 
 
+    # test platform_hart_state_get
+    li  a0, 0
+    jal ra, platform_hart_state_get
+    li  a0, 7
+    jal ra, platform_hart_state_get
+    li  a0, 8
+    jal ra, platform_hart_state_get
+
+    # Test hart 7 start at address s_mode_test_entry therefore changing from M-Mode to S-Mode
+    li a0, 7
+    la a1, s_mode_test_entry
+    li a2, 0xAABBCCDD
+    # we want to comeback here after triggering M-mode trap. Here is considered S-Mode so save the firmware stack pointer
+    jal ra, platform_hart_start
 
     # Start firmware    
     # Send data via a0 register using a function
@@ -334,7 +455,7 @@ multi_hart_init:
         jal ra, platform_hart_stack
         li t0, -1
         beq a0, t0, _init_stack_fault                    # stack mapping failed
-        # Assign the stack pointer to the boot hart
+        # Assign the stack pointer to the hart
         mv sp, a0
 
         # Configure M-mode trap_handler
@@ -349,6 +470,7 @@ multi_hart_init:
         li t0, 0x8 # bit 3 is mstatus.MIE 
         csrs mstatus, t0 # Set mstatus.MIE = 1 to enable global interrupts 
 
+        # ----------------------------------------------------------------
         # When a hart reaches this point it can signal its readiness
         # Address = platform_hart_ready + index * 8
         la t0, platform_hart_ready
@@ -362,6 +484,7 @@ multi_hart_init:
         # Write READY = 1
         li t1, 1
         sd t1, 0(t0) 
+        # ----------------------------------------------------------------
 
     _loop_park:
         wfi # Wait for Interrupt
@@ -562,19 +685,8 @@ _msg:
 trap_handler:
 
     #On RV64, each register is 8 bytes:
-    addi sp, sp, -80 # Allocate 9 x 8 bytes = 72 but it needs to be 16byte aligned -> 80 bytes 
-    sd ra,  0(sp)
-    sd t0,  8(sp)
-    sd t1, 16(sp)
-    sd t2, 24(sp)
-
-    sd a0, 32(sp)
-    sd a1, 40(sp)
-
-    sd t3, 48(sp)
-    sd t4, 56(sp)
-    sd t5, 64(sp)
-
+    addi sp, sp, -TRAP_FRAME_SIZE
+    SAVE_TRAP_CONTEXT
     
     csrr t0, mcause # Read the cause of the trap into t0
     csrr t1, mepc   # Read the program counter, it provides the address of the fault instruction
@@ -607,6 +719,10 @@ trap_exception: # in case the jump did no occur we are in exception mode
     # Test for breakpoint exception
     li t3, TRAP_EXCEPTION_BREAKPOINT
     beq t0, t3, trap_exception_breakpoint
+
+    # Test for ecall exception
+    li t3, TRAP_EXCEPTION_S_ECALL
+    beq t0, t3, trap_exception_s_ecall
 
     # Test for mcall exception
     li t3, TRAP_EXCEPTION_M_ECALL
@@ -645,6 +761,14 @@ trap_exception_breakpoint:
 
 trap_exception_m_ecall:
     j trap_exception_m_ecall
+
+trap_exception_s_ecall:
+    # skip 4 bytes which represent the length of the ecall command and restore mepc return PC after the ecall
+    csrr t0, mepc           
+    addi t0, t0, 4
+    csrw mepc, t0
+    
+    j trap_restore_from_smode
 
 trap_exception_unknown:
     j trap_exception_unknown
@@ -685,6 +809,17 @@ trap_interrupt_software:
     # clear this hart's MSIP or it will enter a loop of interrupts
     sw zero, 0(a0)
 
+    # read hart state
+    csrr a0, mhartid
+    jal ra, platform_hart_state_get
+    li t0, -1
+    beq a0, t0, trap_interrupt_unknown
+    # state = START_PENDING
+    li t0, HART_STATE_START_PENDING
+    # YES => read context (start address, opaque address)
+    beq t0, a0, hart_start_enter_smode
+    # NO => resume normal
+    
     j trap_restore
 
 hart_wait_ready:
@@ -782,19 +917,8 @@ trap_interrupt_stop:
 trap_restore:
     # recover the registers
     #On RV64, each register is 8 bytes:
-    ld ra,  0(sp)
-    ld t0,  8(sp)
-    ld t1, 16(sp)
-    ld t2, 24(sp)
-
-    ld a0, 32(sp)
-    ld a1, 40(sp)
-
-    ld t3, 48(sp)
-    ld t4, 56(sp)
-    ld t5, 64(sp)
-
-    addi sp, sp, 80
+    RESTORE_TRAP_CONTEXT
+    addi sp, sp, TRAP_FRAME_SIZE
 
     mret # Return from trap
 
@@ -1681,8 +1805,372 @@ dtb_context_parser:
             mv a0, t2
             j str_compare_ret
 
+
+
 _debug:
     #j _debug_test
-    #j _debug
+    j _debug
 _debug2:
     j _debug
+
+platform_hart_start:
+    # Input:
+    #   a0 = target hart ID
+    #   a1 = start address
+    #   a2 = opaque value
+    #
+    # Output:
+    #   a0 = 0   success
+    #   a0 = -1  invalid hart
+    #   a0 = -2  hart not STOPPED
+    addi sp, sp, -48 # no corresponding MACRO
+
+    sd ra, 32(sp)
+    sd s0, 24(sp)
+    sd s1, 16(sp)
+    sd s2,  8(sp)
+    sd s3,  0(sp)
+
+    # save hart ID for later use
+    mv s0, a0
+    mv s1, a1
+    mv s2, a2
+    
+    # verify hart exist
+    jal ra, platform_hart_index
+    li t0, -1
+    beq a0, t0, 2f      # hart ID is invalid
+    mv s3, a0           # save hart index
+
+    # get hart state 
+    la t2, platform_hart_state
+    li t0, 0
+    slli t0, s3, 3                      # offset  = index * 8
+    add t0, t0, t2                      # address = base address + offset
+    ld t1, 0(t0)
+
+    # verify state is HART_STATE_STOPPED
+    li t2, HART_STATE_STOPPED
+    bne t2, t1, 3f
+    
+    # store start address
+    la t2, platform_hart_start_addr     # start address
+    li t0, 0
+    slli t0, s3, 3                      # offset  = index * 8
+    add t0, t0, t2                      # address = base address + offset
+    sd s1, 0(t0)                        # platform_hart_start_addr[hart ID] = start address a1
+
+    # store opaque value 
+    la t2, platform_hart_start_opaque
+    li t0, 0
+    slli t0, s3, 3                      # offset  = index * 8
+    add t0, t0, t2                      # address = base address + offset
+    sd s2, 0(t0)
+
+    # write state = HART_STATE_START_PENDING
+    la t2, platform_hart_state
+    li t0, 0
+    slli t0, s3, 3                      # offset  = index * 8
+    add t0, t0, t2                      # address = base address + offset
+    li t1, HART_STATE_START_PENDING
+    sd t1, 0(t0)
+
+    # fence memory to ensure states are written before other harts read the memory
+    /* 
+    For publishing data => 
+        write shared data
+        fence rw, w
+        publish ready / send notification
+        
+    For consuming data
+        read ready/state
+        fence r, rw
+        read/use shared data
+
+    Another way to understand fence
+
+    PRODUCER:
+        DATA
+        DATA
+        DATA
+        ───── FENCE ─────
+        READY / SIGNAL
+    CONSUMER:
+        READY / SIGNAL
+        ───── FENCE ─────
+        DATA
+        DATA
+        DATA
+    */
+    # to order both memory and device I/O operations.
+    fence iorw, iorw # hart that sends will need a counterpart at receiving fence r, rw
+
+    # send IPI
+    mv a0, s0
+    jal ra, hart_send_ipi
+    bnez a0, 5f
+
+    j 1f
+
+    5: 
+        # Only reaches here after we successfully found the hart,
+        # verified STOPPED, and changed it to START_PENDING.
+        # Clear stale start address
+        la   t0, platform_hart_start_addr
+        slli t1, s3, 3
+        add  t0, t0, t1
+        sd   zero, 0(t0)
+
+        # Clear stale opaque
+        la   t0, platform_hart_start_opaque
+        slli t1, s3, 3
+        add  t0, t0, t1
+        sd   zero, 0(t0)
+
+        # Restore state
+        la   t0, platform_hart_state
+        slli t1, s3, 3
+        add  t0, t0, t1
+        li   t2, HART_STATE_STOPPED
+        sd   t2, 0(t0)
+
+        li a0, -1        
+        j 4f
+    3:
+        li a0, -2
+        j 4f
+    2:
+        li a0, -1
+        j 4f
+    1:
+        li a0, 0 
+        j 4f
+    4:
+        # return path, restore stack frame
+        ld ra, 32(sp)
+        ld s0, 24(sp)
+        ld s1, 16(sp)
+        ld s2,  8(sp)
+        ld s3,  0(sp)
+
+        addi sp, sp, 48
+        ret
+
+platform_hart_state_get:
+    # Input:
+    #   a0 = hart ID
+    #
+    # Output:
+    #   a0 = SBI HSM state 0..6
+    #   a0 = -1 if hart ID is invalid
+
+    # get index from hart ID
+    PUSH ra
+
+    jal ra, platform_hart_index
+    li t0, -1
+    beq a0, t0, 2f
+    # read platform_hart_state based on index
+    la t2, platform_hart_state 
+    slli t3, a0, 3                  # offset t3 = index * 8
+    add t5, t2, t3                  # address = platform_hart_state base address + offset
+
+    ld a0, 0(t5)
+    j 1f
+
+    2:
+        li a0, -1
+        POP ra
+        ret
+    1:
+        POP ra
+        ret
+
+platform_hart_states_init:
+    # Input: none
+    #
+    # Output:
+    #   a0 = 0 SUCCESS
+    #   a0 = other in cause of fault 
+    #
+    # Initializes all discovered harts with HART_STATE_STOPPED
+    #
+    la t0, platform_hart_count          # t0 = no. of harts
+    ld t0, 0(t0)
+
+    li t1, 0                            # t1 index to loop from 0 .. platform_hart_count
+    la t2, platform_hart_state          # get start address of platform_hart_state[] array
+
+    1:
+        beqz t0, 2f
+        bgeu t1, t0, 3f                  # branch to end of call if max count has been reached
+        
+        slli t3, t1, 3                  # offset t3 = index * 8
+        add t5, t2, t3                  # address = platform_hart_state base address + offset        
+
+        li t4, HART_STATE_STOPPED       # platform_hart_state[index] = HART_STATE_STOPPED
+        sd t4, 0(t5)
+
+        addi t1, t1,  1                 # index++
+        j 1b
+
+    2:
+        li a0, -1
+        ret
+    3:
+        li a0, 0
+        ret
+
+
+.balign 4 # RISC-V compressed instruction  - 4 bytes normal instruction lenght
+s_mode_test_entry:
+    # test register stack frame
+    li s3, 0x3333
+    li s7, 0x7777
+    li t6, 0x6666
+    li a3, 0xAAAA
+
+    ecall   # test environmental call from S-Mode
+
+    1:
+        j 1b
+
+.balign 4
+trap_handler_from_smode:
+    # first instruction of the M-mode trap handler is to exchange sp with mscratch
+    /* 
+        Before trap:
+        sp       = supervisor stack
+        mscratch = M-mode firmware stack
+    */
+    csrrw sp, mscratch, sp
+
+    # handover the execution of M-Mode trap_handler
+    j trap_handler
+    
+hart_start_enter_smode:
+    
+    # as receiver first fence then read data from memort
+    fence r, rw
+    
+    csrr a0, mhartid
+    jal ra, platform_hart_index
+    li t0, -1
+    beq a0, t0, trap_interrupt_unknown      # hart ID is invalid
+    mv t3, a0                               # save hart index
+
+    PUSH2 s1, s2 
+
+    # load start address
+    la t2, platform_hart_start_addr     # start address
+    li t0, 0
+    slli t0, t3, 3                      # offset  = index * 8
+    add t0, t0, t2                      # address = base address + offset
+    ld s1, 0(t0)                        # platform_hart_start_addr[hart ID] = start address a1
+
+    # store opaque value 
+    la t2, platform_hart_start_opaque
+    li t0, 0
+    slli t0, t3, 3                      # offset  = index * 8
+    add t0, t0, t2                      # address = base address + offset
+    ld s2, 0(t0) # TODO s2 
+
+    # -------------------------------------------------------------------
+    # prepare supervisor context
+    #
+     /* 
+        set mepc
+        set MPP=S
+        set satp=0
+        set a0/a1
+        configure PMP
+        mark STARTED
+        release M-mode trap frame
+        mret
+    */
+    # the goal is to change the mret from call pc to new start address
+    csrw mepc, s1 # future PC = s_mode_test_entry
+    # mstatus.MPP bit 12:11 represent the Machine Previous Privilege 
+    # MPP = 00 → U-mode
+    # MPP = 01 → S-mode
+    # MPP = 11 → M-mode
+    li   t0, (3 << 11)       # 0x1800 = 11 at bits 12:11
+    csrc mstatus, t0         # Clear bit xx -> 00 
+    li   t0, (1 << 11)       # 0x0800 = 01 at bits 12:11
+    csrs mstatus, t0         # Set bit 00 -> 01
+    # disable virtual memory - the mret will fetch directly from physical address
+    # First S-mode test uses bare physical addressing.
+    # No page tables / virtual memory yet.
+    csrw satp, zero
+    # set a0/a1 - SBI hart_start entry arguments 
+    # a0 = hart ID
+    # a1 = opaque data
+    csrr a0, mhartid
+    mv a1, s2
+    # configure PMP - Physical Memory Protection
+    #
+   /* example: setting pmpaddr0 to all ones meaning where is it allowed -> all available memory for S-Mode
+               setting pmpcfg0 show how the memory can be accessed:
+   
+        bit    meaning
+
+        7      L       lock
+        4:3    A       address matching mode
+        2      X       execute
+        1      W       write
+        0      R       read
+    */
+    li   t0, -1
+    csrw pmpaddr0, t0
+
+    li   t0, 0x1f          # NAPOT + R/W/X
+    csrw pmpcfg0, t0
+
+    # disable S-Mode Supervisor Interrupts at entry 
+    # during initializing phase make sure there is no S-Mode interrupts
+    # until the S-Mode can init fully and set its own trap_handler
+    csrci sstatus, 2        # clear sstatus.SIE, bit 1
+
+    # state = STARTED
+    la t2, platform_hart_state
+    li t0, 0
+    slli t0, t3, 3                      # offset  = index * 8
+    add t0, t0, t2                      # address = base address + offset
+    li t1, HART_STATE_STARTED
+    sd t1, 0(t0)
+
+    POP2 s1, s2
+
+    # Discard the old M-mode interrupt frame without restoring all registers
+    addi sp, sp, TRAP_FRAME_SIZE
+
+    # save the M-mode stack
+    csrw mscratch, sp
+    
+    # provide the S-Mode stack
+    la sp, s_mode_test_stack_top
+    # set mtvec for S-Mode
+    la  t0, trap_handler_from_smode
+    csrw mtvec, t0
+
+    mret
+
+trap_restore_from_smode:
+    /* 
+        restore the same saved register frame
+        free the 80-byte M-mode frame
+        swap sp and mscratch
+        execute mret
+    */
+    RESTORE_TRAP_CONTEXT
+    addi sp, sp, TRAP_FRAME_SIZE
+    # Before:
+    #   sp       = M-mode firmware stack
+    #   mscratch = saved S-mode stack
+    #
+    # After:
+    #   sp       = restored S-mode stack
+    #   mscratch = M-mode firmware stack
+    csrrw sp, mscratch, sp
+
+    mret
