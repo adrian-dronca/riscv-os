@@ -93,7 +93,43 @@ Offset   Value   Meaning
 .equ HART_STATE_SUSPEND_PENDING,  5
 .equ HART_STATE_RESUME_PENDING,   6
 
+# ----------------------------------------------------------------
+# SBI Base Extension - EID
+.equ SBI_BASE_EXTENSION_EID,       0x10
+# SBI Function ID - FID
+.equ SBI_BASE_GET_SPEC_VERSION,  0
+.equ SBI_BASE_GET_IMPL_ID,       1
+.equ SBI_BASE_GET_IMPL_VERSION,  2
+.equ SBI_BASE_PROBE_EXTENSION,   3
+.equ SBI_BASE_GET_MVENDORID,     4
+.equ SBI_BASE_GET_MARCHID,       5
+.equ SBI_BASE_GET_MIMPID,        6
 
+# standard SBI Errors
+# https://docs.riscv.org/reference/sbi/v3.0/binary-encoding.html
+.equ SBI_SUCCESS,                0
+.equ SBI_ERR_FAILED,            -1
+.equ SBI_ERR_NOT_SUPPORTED,     -2
+.equ SBI_ERR_INVALID_PARAM,     -3
+.equ SBI_ERR_DENIED,            -4
+.equ SBI_ERR_INVALID_ADDRESS,   -5
+.equ SBI_ERR_ALREADY_AVAILABLE, -6
+.equ SBI_ERR_ALREADY_STARTED,   -7
+.equ SBI_ERR_ALREADY_STOPPED,   -8
+.equ SBI_ERR_NO_SHMEM,          -9
+.equ SBI_ERR_INVALID_STATE,    -10
+.equ SBI_ERR_BAD_RANGE,        -11
+.equ SBI_ERR_TIMEOUT,          -12
+.equ SBI_ERR_IO,               -13
+.equ SBI_ERR_DENIED_LOCKED,    -14
+# ----------------------------------------------------------------
+.equ SBI_SPEC_VERSION_MAJOR, 2
+.equ SBI_SPEC_VERSION_MINOR, 0
+# encoded_version = (major << 24) | minor
+.equ SBI_SPEC_VERSION, ((SBI_SPEC_VERSION_MAJOR << 24) | SBI_SPEC_VERSION_MINOR)
+# 
+.equ IRONHART_SBI_SPEC_ID, 0xFF # temp
+.equ IRONHART_SBI_IMPL_VERSION, 0x01 # temp
 # MACRO segment
     .macro PUSH reg
         addi sp, sp, -16
@@ -768,7 +804,11 @@ trap_exception_s_ecall:
     addi t0, t0, 4
     csrw mepc, t0
     
-    j trap_restore_from_smode
+    # check SBI data
+    j sbi_dispatch
+
+    # restore from S-Mode trap
+    #j trap_restore_from_smode
 
 trap_exception_unknown:
     j trap_exception_unknown
@@ -1808,8 +1848,7 @@ dtb_context_parser:
 
 
 _debug:
-    #j _debug_test
-    j _debug
+    #
 _debug2:
     j _debug
 
@@ -2030,12 +2069,217 @@ s_mode_test_entry:
     li t6, 0x6666
     li a3, 0xAAAA
 
-    ecall   # test environmental call from S-Mode
+    # test version
+    li a7, SBI_BASE_EXTENSION_EID
+    li a6, SBI_BASE_GET_SPEC_VERSION
+    ecall
+    
+    # test Implementation ID
+    li a7, SBI_BASE_EXTENSION_EID
+    li a6, IRONHART_SBI_SPEC_ID
+    ecall
+
+    # test Implementation version
+    li a7, SBI_BASE_EXTENSION_EID
+    li a6, SBI_BASE_GET_IMPL_VERSION
+    ecall
+
+    # test marchid
+    li a7, 0x10 # SBI Base Extension
+    li a6, 5    # get marchid 
+    ecall       # test environmental call from S-Mode
+
+    # test mvendorid
+    li a7, 0x10 # SBI Base Extension
+    li a6, 4    # get mvendorid 
+    ecall       # test environmental call from S-Mode
+    
+    # test probe extension
+    li a7, SBI_BASE_EXTENSION_EID
+    li a6, SBI_BASE_PROBE_EXTENSION
+    li a0, SBI_BASE_EXTENSION_EID
+    ecall
+    
+    # test probe unsupported extension
+    li a7, SBI_BASE_EXTENSION_EID
+    li a6, SBI_BASE_PROBE_EXTENSION
+    li a0, 0x12345678
+    ecall
+
+    # test mimpid
+    li a7, 0x10 # SBI Base Extension
+    li a6, 6    # get mimpid 
+    ecall
+    
+    # negative test
+    li a7, SBI_BASE_EXTENSION_EID
+    li a6, 99
+    ecall
+
+    li a7, 0x12345678
+    li a6, 0
+    ecall
 
     1:
         j 1b
 
 .balign 4
+sbi_dispatch:
+    # Input
+    # a7 = SBI Extension ID (EID)
+    # a6 = SBI Function ID  (FID)
+    # a0-a5 = function arguments
+    #
+    # Output
+    # a0 = SBI error code   
+    # a1 = SBI return value
+    #
+    # because right now we are located in M-Mode which can call any functions and a0..a7 are caller-saved registers
+    # meaning any function is allowed to overwrite them it is possible to lose a6 and a7 => best design choice to read
+    # directly from the stack to get correct value
+    # live a7 = working register
+    # 232(sp) = = original S-mode a7 at ecall time
+    #
+    ld t0, 232(sp)        # original S-mode a7 = EID
+    ld t1, 224(sp)        # original S-mode a6 = FID
+
+    li t2, SBI_BASE_EXTENSION_EID
+    bne t2, t0, 1f
+
+    # check for sbi_get_spec_version
+    li t2, SBI_BASE_GET_SPEC_VERSION
+    beq t2, t1, sbi_get_spec_version
+
+    # check for sbi_get_impl_id
+    li t2, SBI_BASE_GET_IMPL_ID
+    beq t2, t1, sbi_get_impl_id
+
+    # check for sbi_get_impl_version
+    li t2, SBI_BASE_GET_IMPL_VERSION
+    beq t2, t1, sbi_get_impl_version
+
+    # check for sbi_probe_extension
+    li t2, SBI_BASE_PROBE_EXTENSION
+    beq t2, t1, sbi_probe_extension
+
+    # check for sbi_get_mvendorid
+    li t2, SBI_BASE_GET_MVENDORID
+    beq t2, t1, sbi_get_mvendorid
+
+    # check for sbi_get_marchid
+    li t2, SBI_BASE_GET_MARCHID
+    beq t2, t1, sbi_get_marchid
+
+    # check for sbi_get_mimpid
+    li t2, SBI_BASE_GET_MIMPID
+    beq t2, t1, sbi_get_mimpid
+
+    # if this reaches w/o jump its a memory error
+    j 1f
+
+    # all below calls will work with t3/t4 registers to return a0/a1 values to S-Mode trap frame
+    sbi_get_spec_version:
+        # Input:  none
+        # Output:
+        #       a0 = 0
+        #       a1 = encoded SBI version
+        #
+        li t3, SBI_SUCCESS
+        li t4, SBI_SPEC_VERSION
+        j 2f
+
+    sbi_get_impl_id:
+        # Input:  none
+        # Output:
+        #       a0 = 0
+        #       a1 = encoded SBI ID
+        #
+        li t3, SBI_SUCCESS
+        li t4, IRONHART_SBI_SPEC_ID
+        j 2f
+
+    sbi_get_impl_version:
+        # Input:  none
+        # Output:
+        #       a0 = 0
+        #       a1 = encoded SBI implementationID
+        #
+        li t3, SBI_SUCCESS
+        li t4, IRONHART_SBI_IMPL_VERSION
+        j 2f
+    sbi_probe_extension:
+        # Input:  
+        #       original a0 = EID
+        # Output:
+        #       a0 = SBI_SUCCESS = 0
+        #       a1 = 0  -> extension is NOT available
+        #       a1 != 0 -> extension IS available
+        #
+        # Arguments:
+        #       a7 = EID of the extension containing the function being called
+        #       
+        # t0, 232(sp) a7 = EID
+        # t1, 224(sp) a6 = FID
+        # t3, 176(sp) a0 = SBI error code
+        # t4, 184(sp) a1 = SBI return value
+        ld t3, 176(sp) # a0 -> load the EID to probe from the original S-mode trap frame
+        # TODO now only support SBI_BASE_EXTENSION_EID = 0x10
+        # for future make an array of supported EID and check if the requested EID is in the array
+        li t5, SBI_BASE_EXTENSION_EID
+        bne t3, t5, 3f
+        # SUCCESS
+        li t3, SBI_SUCCESS
+        li t4, 1 # extension is available
+        j 2f
+        3:
+            # EID is not found in array, therefore not supported
+            li t3, SBI_SUCCESS
+            li t4, 0 # extension is NOT available
+            j 2f
+
+    sbi_get_mvendorid:
+        # Input:  none
+        # Output:
+        #       a0 = 0
+        #       a1 = CSR mvendorid
+        #
+        li t3, SBI_SUCCESS
+        csrr t4, mvendorid
+        j 2f
+    sbi_get_marchid:
+        # Input:  none
+        # Output:
+        #       a0 = 0
+        #       a1 = CSR marchid
+        #
+        li t3, SBI_SUCCESS
+        csrr t4, marchid
+        j 2f
+    sbi_get_mimpid:
+        # Input:  none
+        # Output:
+        #       a0 = 0
+        #       a1 = CSR mimpid
+        #
+        li t3, SBI_SUCCESS
+        csrr t4, mimpid
+        j 2f
+    1:
+        # unsupported base extension
+        li a0, SBI_ERR_NOT_SUPPORTED    # write in the original S-Mode trap frame
+        sd a0, 176(sp)                  # return a0
+        li a1, 0
+        sd a1, 184(sp)                  # return a1
+        j trap_restore_from_smode
+    2:
+        # restore from S-Mode trap
+        #sd t0, 232(sp)        # save new S-mode a7 = EID
+        #sd t1, 224(sp)        # save new S-mode a6 = FID
+        sd t3, 176(sp)        # save new S-mode a0 = SBI error code
+        sd t4, 184(sp)        # save new S-mode a1 = SBI return value
+        j trap_restore_from_smode
+
+
 trap_handler_from_smode:
     # first instruction of the M-mode trap handler is to exchange sp with mscratch
     /* 
